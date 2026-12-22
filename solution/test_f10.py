@@ -27,6 +27,7 @@ class ToyCPU:
         return 0 if ids[-1] == 0 else self.answer[len(self.state)]
 
     def predict_many(self, ids, pos):
+        assert 1 <= len(ids) <= 3
         return [self.feed([x], pos+i) for i, x in enumerate(ids)]
 
     def eog(self, tok):
@@ -76,7 +77,7 @@ def evaluate(answer, history, limit=None, **kw):
 
 class Tests(unittest.TestCase):
     def test_reject_first_and_middle(self):
-        for i in (0, 2):
+        for i in (0, 1):
             truth = [1, 2, 3, 4, 5, 6, 7]
             wrong = truth.copy()
             wrong[i+1] = 91
@@ -90,7 +91,7 @@ class Tests(unittest.TestCase):
     def test_all_accepted_and_limit(self):
         answer = [1, 2, 3, 4, 5, 6]
         s = evaluate(answer, answer + [7])
-        self.assertEqual((s.metrics["accepted"], s.metrics["bonuses"]), (4, 1))
+        self.assertEqual((s.metrics["accepted"], s.metrics["bonuses"]), (3, 2))
         self.assertEqual(s.metrics["replay_tokens"], 0)
         self.assertEqual(evaluate([1], answer).metrics["batches"], 0)
 

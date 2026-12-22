@@ -1,0 +1,162 @@
+"""Audit all controls and export per-turn, per-group and per-order F10 measurements."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import statistics
+from pathlib import Path
+
+
+def check(test, msg):
+    if not test:
+        raise ValueError(msg)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def export(path, rows):
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, list(dict.fromkeys(k for r in rows for k in r)))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def ratio(a, b):
+    return a / b if b else None
+
+
+def read_run(root, reference, mode, k):
+    label = f"{mode}-{k}S"
+    result = load(root / f"{label}.json")
+    info, records = result["summary"], result["records"]
+    limit = k * reference["summary"]["largest"]
+    check(info["verified"] and result["sha256"] == reference["sha256"], label)
+    check(info["budget"] == limit and info["peak"] <= limit, f"budget {label}")
+    check(info["n"] == 48 and info["task_count"] == 8 and info["batch_size"] == 1
+          and not info["gap_ms"], f"workload {label}")
+    check(list(records) == list(reference["records"]), f"order {label}")
+    phases = [] if mode == "starter" else load(root / f"{label}-phases.json")
+    if mode != "starter":
+        check([str(p["id"]) for p in phases] == list(records), f"phases {label}")
+    seq = []
+    for idx, (key, rec) in enumerate(records.items()):
+        original = reference["records"][key]
+        check(all(rec[x] == original[x] for x in ("tokens", "task", "turn", "scenario")),
+              f"reference mismatch {label} id={key}")
+        row = dict(budget=f"{k}S", mode=mode, id=int(key), task=rec["task"], turn=rec["turn"],
+                   scenario=rec["scenario"], tokens=len(rec["tokens"]), reused=rec["reused"],
+                   peak=rec["peak"], elapsed_ms=rec["elapsed_ms"], ttft_ms=rec["ttft_ms"],
+                   tail_ms=rec["last_token_ms"]-rec["ttft_ms"])
+        if phases:
+            phase = phases[idx]
+            row.update({f: v for f, v in phase.items() if f.endswith("_ns")})
+            m = phase["metrics"]
+            if mode != "off":
+                check(m["history"] == idx and m["generated"] == row["tokens"]
+                      and m["fixed"] == (2 if mode == "fixed2" else 0), f"mode {label}")
+                check(m["accepted"] + m["rejected"] == m["proposed"]
+                      and m["rejected"] == m["discarded"] + m["mismatches"]
+                      and 1 + m["accepted"] + m["bonuses"] + m["mismatches"]
+                      + m["serial_steps"] == row["tokens"], f"accounting {label} {key}")
+                check(m["retained"] <= row["peak"] and m["live_bytes"] <= m["table_bytes"]
+                      and m["table_bytes"] <= m["retained"], f"storage {label} {key}")
+                for field in ("proposed", "accepted"):
+                    check(sum(m[f"{field}_{j}"] for j in range(1, 5)) == m[field],
+                          f"order counts {label} {key}")
+                    if mode == "fixed2":
+                        check(m[f"{field}_2"] == m[field], f"fixed order {label} {key}")
+                row.update(m)
+        seq.append(row)
+    return seq
+
+
+def aggregate(seq, name):
+    def total(k):
+        return sum(r[k] for r in seq)
+    def col(k):
+        return [r[k] for r in seq]
+    n = len(seq)
+    count, ms = total("tokens"), total("elapsed_ms")
+    times = [sum(r["elapsed_ms"] for r in seq if r["task"] == task) for task in set(col("task"))]
+    row = dict(budget=seq[0]["budget"], mode=seq[0]["mode"], group=name, rounds=n,
+               tokens=count, total_s=ms/1000, task_p50_s=statistics.median(times)/1000,
+               task_max_s=max(times)/1000, ttft_p95_ms=sorted(col("ttft_ms"))[math.ceil(.95*n)-1],
+               tpot_ms=ratio(total("tail_ms"), count-n), tokens_s=1000*count/ms,
+               peak_bytes=max(col("peak")), reused=total("reused"))
+    if "decode_ns" in seq[0]:
+        for field in ("prefill", "decode", "restore", "save", "clear", "lookup", "tokenize"):
+            row[field + "_ms"] = total(field+"_ns")/1e6
+        row["decode_per_output_ms"] = row["decode_ms"]/count
+    if "proposed" in seq[0]:
+        for field in ("proposed", "accepted", "rejected", "mismatches", "discarded",
+                      "batches", "backoffs", "bonuses", "guard_evictions", "budget_skips",
+                      "replay_tokens", "evicted", "expired", "misses", "serial_steps"):
+            row[field] = total(field)
+        row.update(acceptance=ratio(total("accepted"), total("proposed")),
+                   coverage=total("accepted")/count, active_turns=sum(x > 0 for x in col("proposed")),
+                   entries_start=seq[0]["entries_before"], entries_end=seq[-1]["entries"],
+                   entries_mean=statistics.mean(col("entries")), entries_max=max(col("entries")),
+                   table_bytes=max(col("table_bytes")), guard_peak_bytes=max(col("guard_peak")))
+        for field in ("draft", "verify", "guard_save", "recovery", "serial", "update"):
+            row[field+"_ms"] = total(field+"_ns")/1e6
+    return row
+
+
+def groups(seq):
+    yield "all", seq
+    yield "first_request", seq[:1]
+    yield "later_requests", seq[1:]
+    yield "first_ticket", seq[:6]
+    yield "later_tickets", seq[6:]
+    yield "turn_1", [r for r in seq if r["turn"] == 1]
+    yield "turn_2_to_6", [r for r in seq if r["turn"] > 1]
+    # ID groups are for offline reporting only. Runner code never reads these labels.
+    yield "F10", [r for r in seq if r["task"] in (1, 3, 5, 7)]
+    for i in range(1, 9):
+        yield f"task_{i}", [r for r in seq if r["task"] == i]
+    for label in dict.fromkeys(r["scenario"] for r in seq):
+        yield label, [r for r in seq if r["scenario"] == label]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("results", type=Path)
+    root = ap.parse_args().results
+    ref = load(root / "reference.json")
+    data = Path(__file__).resolve().parents[1] / "framework" / "dev.jsonl"
+    check(hashlib.sha256(data.read_bytes()).hexdigest() == ref["sha256"], "input hash")
+    check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48, "reference")
+    turns, stats, orders = [], [], []
+    for k in (2, 4):
+        controls = {}
+        for mode in ("off", "starter", "fixed2", "on"):
+            seq = read_run(root, ref, mode, k)
+            turns.extend(seq)
+            for group, rows in groups(seq):
+                row = aggregate(rows, group)
+                if mode == "off":
+                    controls[group] = row
+                base = controls[group]
+                row["speedup_vs_off"] = base["total_s"] / row["total_s"]
+                if "decode_ms" in row:
+                    row["decode_speedup"] = ratio(base["decode_ms"], row["decode_ms"])
+                stats.append(row)
+                if group == "all":
+                    print(k, mode, "verified", "total_s", round(row["total_s"], 3),
+                          "accepted/proposed", row.get("accepted"), row.get("proposed"))
+                if mode in ("on", "fixed2"):
+                    for j in range(1, 5):
+                        n = sum(r[f"proposed_{j}"] for r in rows)
+                        a = sum(r[f"accepted_{j}"] for r in rows)
+                        orders.append(dict(budget=f"{k}S", mode=mode, group=group, order=j,
+                                           proposed=n, accepted=a, acceptance=ratio(a, n)))
+    export(root / "turns.csv", turns)
+    export(root / "groups.csv", stats)
+    export(root / "orders.csv", orders)
+
+
+if __name__ == "__main__":
+    main()

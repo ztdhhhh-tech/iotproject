@@ -8,7 +8,9 @@ WAYS = 8
 MAX_BUCKETS = 512
 TTL = 16
 MAX_ORDER = 4
-DRAFT = 4
+# The known seed adds one position. At width 4 and 5 the bundled CPU backend
+# diverged from single-token state even when the batch's greedy IDs matched.
+DRAFT = 2
 HEADER = sys.getsizeof(bytearray()) + 1  # bytearray(n) also owns a trailing NUL
 
 
