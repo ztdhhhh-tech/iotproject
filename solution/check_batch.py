@@ -42,6 +42,21 @@ def main():
             print("inputs", n, "predictions_equal", match, "state_equal", same_state)
             if n <= DRAFT+1 and not (match and same_state):
                 raise SystemExit("This CPU backend failed the short-batch regression")
+            if 2 <= n <= DRAFT + 1:
+                # Reject input 1 or 2. The guard is restored over a dirty state,
+                # then the true correction is included in the replay.
+                cpu.restore(snap, p)
+                wrong = ids[:-1]
+                wrong[-1] = int(wrong[-1] == 0)
+                wrong.extend([first] * (3-len(wrong)))
+                preds = cpu.predict_many(wrong, p)
+                if preds[n-2] != ids[n-1]:
+                    raise SystemExit("unexpected prediction before the injected mismatch")
+                cpu.restore(snap, p)
+                nxt = cpu.feed(ids[:-1], p)
+                if nxt != ids[-1] or state != cpu.save(cpu.size()):
+                    raise SystemExit("fused recovery diverged from serial state")
+                print("rejection", n-1, "next_token_equal", True, "state_equal", True)
     finally:
         cpu.close()
 

@@ -38,9 +38,15 @@ class ToyCPU:
 
     def save(self, n):
         assert self.n == n
-        return list(self.state)
+        return bytearray(self.state) if n == 64 else bytearray(n)
+
+    def save_into(self, block):
+        assert len(block) == self.size()
+        block[:len(self.state)] = bytes(self.state)
 
     def restore(self, block, pos):
+        if isinstance(block, memoryview):
+            block = block[:pos-10]
         assert len(block) + 10 == pos
         self.state = list(block)
 
@@ -48,8 +54,8 @@ class ToyCPU:
         self.state.clear()
 
 
-def session(answer=(), budget=2**20, **kw):
-    with patch.dict(os.environ, F10_MODE="variable"):
+def session(answer=(), budget=2**20, opt="full", **kw):
+    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt):
         return Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
 
 
@@ -67,11 +73,14 @@ def evaluate(answer, history, limit=None, **kw):
     s.metrics = {}
     s.decode(SimpleNamespace(limit=limit or len(answer)), answer[0], 10, emit)
     assert out == answer, (out, answer)
-    assert s.used == s.table.bytes and s.peak <= s.budget
+    assert s.used == s.table.bytes + s.buffer.charge and s.peak <= s.budget
     m = s.metrics
     assert m["accepted"] + m["rejected"] == m["proposed"]
     assert m["mismatches"] + m["discarded"] == m["rejected"]
-    assert s.cpu.state == answer[:-1] or (answer[-1] == 0 and s.cpu.state == answer)
+    if answer[-1] != 0:
+        assert s.cpu.state == answer[:-1]
+    assert m["accepted"] + m["mismatches"] + m["bonuses"] + m["serial_steps"] + m["recovery_outputs"] + 1 == len(answer)
+    assert m["buffer_hits"] + m["buffer_allocs"] == m["batches"]
     return s
 
 
@@ -130,6 +139,73 @@ class Tests(unittest.TestCase):
         s = evaluate(answer, answer, size=2**20)
         self.assertGreater(s.metrics["budget_skips"], 0)
         self.assertEqual(s.metrics["batches"], 0)
+
+
+    def test_guard_pool_grows_and_reuses(self):
+        s = session()
+        m = dict(buffer_hits=0, buffer_allocs=0, allocated_bytes=0,
+                 buffer_drops=0, guard_evictions=0)
+        t = s.table.bytes
+        self.assertTrue(s.buffer.acquire(s, 128, m))
+        first = s.buffer.data
+        self.assertTrue(s.buffer.acquire(s, 130, m))
+        self.assertIs(first, s.buffer.data)
+        del first
+        self.assertTrue(s.buffer.acquire(s, 2048, m))
+        self.assertEqual((m["buffer_hits"], m["buffer_allocs"], m["buffer_drops"]), (1, 2, 1))
+        self.assertEqual(s.used, t + sys.getsizeof(s.buffer.data))
+        s.buffer.release(s)
+        self.assertEqual(s.used, t)
+
+    def test_prefix_can_reclaim_guard(self):
+        s = session(size=80)
+        s.metrics = {}
+        m = dict(buffer_hits=0, buffer_allocs=0, allocated_bytes=0,
+                 buffer_drops=0, guard_evictions=0)
+        self.assertTrue(s.buffer.acquire(s, 400000, m))
+        s.cpu.n = 750000
+        s.save_cache(None, (1, 2))
+        self.assertEqual(s.buffer.charge, 0)
+        self.assertEqual(s.metrics["prefix_reclaims"], 1)
+        self.assertEqual(s.used, s.table.bytes + len(s.blocks[(1, 2)]))
+        self.assertFalse(s.buffer.acquire(s, 400000, m))
+        self.assertIn((1, 2), s.blocks)
+
+    def test_gate_uses_only_evidence(self):
+        t = session().table
+        for _ in range(2):
+            t.learn([7, 2, 3, 4])
+            t.learn([8, 2, 3, 5])
+        self.assertEqual(t.risk([7, 2, 3], 4, 3), "unconfirmed")
+        t.learn([7, 2, 3, 4])
+        self.assertIsNone(t.risk([7, 2, 3], 4, 3))
+        self.assertEqual(t.risk([5, 6], 7, 1), "weak_first")
+        self.assertIsNone(t.risk([6], 7, 1))
+
+    def test_no_terminal_replay(self):
+        s = evaluate([1, 0], [1, 2, 3], limit=6)
+        self.assertEqual((s.metrics["terminal_rejects"], s.metrics["restores"]), (1, 0))
+
+    def test_modes_and_fused_recovery(self):
+        for mode in ("full", "pool", "legacy"):
+            s = evaluate([1, 2, 3, 4, 5, 6], [1, 2, 9, 4, 5, 6], opt=mode)
+            self.assertEqual(s.metrics["recovery_outputs"], int(mode == "full"))
+            self.assertEqual(s.metrics["restores"], 1)
+            self.assertEqual(s.metrics["replay_tokens"], 2)
+            self.assertEqual(s.metrics["buffer_bytes"] == 0, mode == "legacy")
+
+    def test_history_fuzz_and_empty_budget(self):
+        import random
+        rng = random.Random(129)
+        for _ in range(80):
+            size = rng.randrange(3, 22)
+            truth = [rng.randint(1, 9) for _ in range(size)]
+            history = truth.copy()
+            history[rng.randrange(1, size)] = rng.randint(1, 9)
+            if rng.randrange(4) == 0:
+                truth[-1] = 0
+            for mode in ("full", "pool", "legacy"):
+                evaluate(truth, history, budget=rng.choice([0, 18000, 2**20]), opt=mode)
 
 
 if __name__ == "__main__":

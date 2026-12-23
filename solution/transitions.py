@@ -71,7 +71,7 @@ class Transitions:
                 evicted += self.add(key_of(output[i-k:i], k), output[i])
         return expired, evicted
 
-    def best(self, key):
+    def evidence(self, key):
         total = top = 0
         pick = None
         for p in self.offsets(key):
@@ -81,7 +81,22 @@ class Transitions:
                 if row[5] > top:
                     top, pick = row[5], row[4]
         # Require at least two observations for the winner and 80% of all votes.
-        return pick if top >= 2 and 5 * top >= 4 * total else None
+        return (pick if top >= 2 and 5 * top >= 4 * total else None), top
+
+    def best(self, key):
+        return self.evidence(key)[0]
+
+    def risk(self, output, first, order):
+        """Gate before a snapshot. A wrong first guess invalidates the whole batch."""
+        if order == 1 and len(output) > 1:
+            # Only a one-token suffix survived despite a longer history.
+            return "weak_first"
+        if order > 2:
+            _, votes = self.evidence(key_of(output, order))
+            if votes < 3 and self.best(key_of(output, 2)) != first:
+                # Sparse long-context evidence needs a corroborating shorter vote.
+                return "unconfirmed"
+        return None
 
     def draft(self, output, room, fixed, eog):
         if not self.live or room <= 0:

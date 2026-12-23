@@ -60,7 +60,7 @@ def read_run(root, reference, mode, k):
                 check(m["accepted"] + m["rejected"] == m["proposed"]
                       and m["rejected"] == m["discarded"] + m["mismatches"]
                       and 1 + m["accepted"] + m["bonuses"] + m["mismatches"]
-                      + m["serial_steps"] == row["tokens"], f"accounting {label} {key}")
+                      + m["serial_steps"] + m.get("recovery_outputs", 0) == row["tokens"], f"accounting {label} {key}")
                 check(m["retained"] <= row["peak"] and m["live_bytes"] <= m["table_bytes"]
                       and m["table_bytes"] <= m["retained"], f"storage {label} {key}")
                 for field in ("proposed", "accepted"):
@@ -68,6 +68,17 @@ def read_run(root, reference, mode, k):
                           f"order counts {label} {key}")
                     if mode == "fixed2":
                         check(m[f"{field}_2"] == m[field], f"fixed order {label} {key}")
+                if "opt" in m:
+                    expected = {"pool": "pool", "v1": "legacy"}.get(mode, "full")
+                    check(m["opt"] == expected, f"option {label} {key}")
+                    check(m["buffer_allocs"] + m["buffer_hits"] == m["batches"]
+                          and m["restores"] + m["terminal_rejects"] == m["mismatches"]
+                          and m["recovery_outputs"] == (m["restores"] if expected == "full" else 0)
+                          and m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
+                          and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] == m["retained"],
+                          f"rollback accounting {label} {key}")
+                else:
+                    check(mode == "v1", f"missing V2 instrumentation {label}")
                 row.update(m)
         seq.append(row)
     return seq
@@ -102,6 +113,14 @@ def aggregate(seq, name):
                    table_bytes=max(col("table_bytes")), guard_peak_bytes=max(col("guard_peak")))
         for field in ("draft", "verify", "guard_save", "recovery", "serial", "update"):
             row[field+"_ms"] = total(field+"_ns")/1e6
+        if "opt" in seq[0]:
+            for field in ("weak_first", "unconfirmed", "buffer_allocs", "buffer_hits",
+                          "buffer_drops", "prefix_reclaims", "allocated_bytes", "written_bytes",
+                          "restores", "terminal_rejects", "recovery_outputs"):
+                row[field] = total(field)
+            row["buffer_peak_bytes"] = max(col("buffer_bytes"))
+            for field in ("guard_restore", "recovery_feed", "skip"):
+                row[field+"_ms"] = total(field+"_ns")/1e6
     return row
 
 
@@ -132,7 +151,7 @@ def main():
     turns, stats, orders = [], [], []
     for k in (2, 4):
         controls = {}
-        for mode in ("off", "starter", "fixed2", "on"):
+        for mode in ("off", "starter", "fixed2", "v1", "pool", "on"):
             seq = read_run(root, ref, mode, k)
             turns.extend(seq)
             for group, rows in groups(seq):
@@ -147,7 +166,7 @@ def main():
                 if group == "all":
                     print(k, mode, "verified", "total_s", round(row["total_s"], 3),
                           "accepted/proposed", row.get("accepted"), row.get("proposed"))
-                if mode in ("on", "fixed2"):
+                if mode in ("on", "fixed2", "v1", "pool"):
                     for j in range(1, 5):
                         n = sum(r[f"proposed_{j}"] for r in rows)
                         a = sum(r[f"accepted_{j}"] for r in rows)
