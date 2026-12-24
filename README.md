@@ -1,6 +1,6 @@
 # F10 跨轮变阶语言模型辅助解码 · 第二版
 
-本组研究在端侧 CPU 上用以往工单的已确认输出提出短候选，逐位置交给主模型核对。两版实测提交均保留在当前分支历史里。文档提交只补充复现说明和结果。
+本组研究在端侧 CPU 上用以往工单的已确认输出提出短候选，逐位置交给主模型核对。两版实测提交均保留在当前分支历史里。后续提交补充复现与分析工具，不改变实测推理实现。
 
 | 版本 | 实测提交 | 改动 |
 | --- | --- | --- |
@@ -17,47 +17,65 @@
 
 转移表仍然只在整轮输出结束后更新，保留上一版的 16 轮过期策略和 8 路组相联替换。代码只使用 Python 标准库和课程后端。原框架、输入、模型、前缀匹配和计时方式不变。
 
-## 复现命令
+## 从空目录复现
 
-使用 Linux、Python 3.12、GCC 13、CMake 3.28 和随附 CPU 源码。服务器上在仓库根目录加载 `.env`。换机器时先按[正式权重说明](docs/实验说明.md#正式模型)设置绝对路径 `MODEL`，并调整 CPU 编号。以下使用 8 个高性能核，所有组顺序运行。结果写入新目录。
+在 Linux 上准备 Git、Python 3.9 以上、CMake、Make 和支持 C++17 的编译器。[安装说明](docs/实验说明.md#准备环境)列出了依赖。本次使用 Python 3.12、GCC 13 和 CMake 3.28，推理后端为随附的 llama.cpp CPU 版。
+
+### 先做无权重自检
+
+在空目录执行以下命令。克隆时指定 `F10-v2` 并保留完整历史，方便随后独立运行第一版。以下自检不需要 `.env`、正式模型或指定的 CPU 编号。
 
 ```sh
-. ./.env
+git clone --branch F10-v2 https://github.com/ztdhhhh-tech/iotproject.git iotproject
+cd iotproject
 python3 framework --verify
 python3 -B solution/test_f10.py -v
+python3 -B solution/test_analysis.py -v
 env -u MODEL python3 framework --quick --threads 2
-taskset -c 5-8,15-18 python3 -B solution/check_batch.py --threads 8
+```
 
-# 从已有 Git 历史导出第一版，复用当前已编译的同版本 CPU 库
-v1=$(mktemp -d "$PWD/build/f10-v1-XXXXXX")
-git archive cafbc88bd0a27a49d2520a94b49ff71c5498f767 | tar -xf - -C "$v1"
-backend=$(python3 -B framework/backend.py)
-(cd "$v1" && LLAMA_SRC="$backend/source" LLAMA_LIB="$backend/compiled/bin" python3 framework --build)
-export F10_V1_RUNNER="$v1/framework/runner"
+自检使用随机权重，检查三组输出是否都通过。首次编译需几分钟。以下命令均在仓库根目录运行。
 
-out=results/f10-v2-repeat
-F10_OPT=full F10_MODE=variable taskset -c 5-8,15-18 python3 framework --threads 8 --out "$out"
-taskset -c 5-8,15-18 sh solution/controls.sh "$out" 8
+### 正式实验
+
+将[正式权重](docs/实验说明.md#正式模型)的三个分片放在同一目录，把下面的路径换成第一片的实际路径。若已经导出 `MODEL`，直接运行脚本即可。仅在没有设置 `MODEL` 时，脚本才尝试加载本机已有的 `.env`。
+
+```sh
+export MODEL="$HOME/models/qwen/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+sh solution/reproduce.sh
+```
+
+默认使用 8 线程、自动标定 S，不绑核。按课程最终参数选择以下配置，**每次调用都会重新跑完整实验**。
+
+- 若公布了统一 S，使用 `sh solution/reproduce.sh --size 106375820`，将示例数字替换成公布的字节数。本文实测的 106,375,820 B 由完整公开集自动标定。不要用六轮自检的 S。
+- 用 `THREADS` 设置推理线程数。原实验在 ARM64 主机上执行，使用 `THREADS=8 CPU_SET=5-8,15-18 sh solution/reproduce.sh` 可复现原绑核方式。其他机器只有在确认可用 CPU 编号并安装 `taskset` 后才设置 `CPU_SET`。
+- 可先单独运行 `python3 framework --quick --threads 8` 检查正式模型。脚本也会在正式评测前执行六轮自检和宽度 1–3 的状态回归。若服务器已经设置了配套的 `LLAMA_SRC`、`LLAMA_LIB`，两版共用这套库，否则默认编译随附源码。
+
+[完整脚本](solution/reproduce.sh) 先跑课程框架的无缓存参考和两档 `starter/off/on`，再用 [controls.sh](solution/controls.sh) 补跑固定二阶、仅复用缓冲区以及第一版。最后执行 2S 反序补测并自动分析。各组按顺序运行，复用同一参考和实际限额。每次新建结果目录，开头和结尾的 `Results:` 行给出完整路径。
+
+- `off` 为逐 token 基线，默认 `on` 为第二版变阶。单独运行框架时，设置 `F10_MODE=fixed2` 只按二阶提议，`F10_OPT=pool` 仅开启缓冲区复用，`F10_OPT=legacy` 关闭第二版优化。
+- 目录中的 `v1-source.txt`（与 `full/` 同级）标明第一版来源。有 Git 历史时从表中的第一版提交导出独立入口，这是本次正式比较的方式。源码包或浅克隆不含该提交时，脚本会明确提示改用兼容模式。
+- 原始 `summary.md` 只汇总课程框架的六组。分析脚本生成 `groups.csv`（筛选 `group=all` 查看 12 组，`group=F10` 查看指定 24 轮）、`orders.csv`（逐阶接受率）、`turns.csv`（逐轮明细）。
+- `*-phases.json` 的 `metrics` 记录阶段计数。第二版核对 `prefix_bytes + table_bytes + buffer_bytes = retained` 并检查峰值。`guard_save_ns` 包含申请和保存时间，`verify_ns` 计量主模型批量核验，`recovery_ns` 包含恢复和重放，合并时还包括生成纠正后的下一枚预测。三者均包含在 `decode_ns` 内。
+
+### 已有结果与反序补测
+
+已有完整 12 组结果时，可直接重新分析，无需模型。把 `out` 改成实际目录。若提供 `--size`，分析脚本只校验给定值，不会更改记录。
+
+```sh
+out=results/f10-v2-full
 python3 solution/analyze.py "$out"
 ```
 
-- 框架的 `off` 关闭本组全部算法，`starter` 为原 C++。默认 `on` 即第二版变阶。设置 `F10_MODE=fixed2` 只按固定二阶生成，`F10_OPT=pool` 保留第一版的候选和拒绝处理，只更换缓冲区。设置 `F10_OPT=legacy` 则关闭这些第二版优化。
-- 上述命令需要 Git 历史。只有源码压缩包时可跳过导出及编译第一版的命令，执行 `unset F10_V1_RUNNER`，此时补测脚本用兼容模式模拟第一版。本次正式比较直接运行独立导出的第一版代码。
-- [controls.sh](solution/controls.sh) 复用标准框架的无缓存参考和两档预算，依次跑固定阶、只复用缓冲区、第一版。原始 `summary.md` 是课程框架的六行汇总。完整结果见分析脚本生成的 `groups.csv`（筛选 `group=all`）、`orders.csv` 和 `turns.csv`。`group=F10` 对应选题表标注的 24 轮。
-- 计数保存在 `*-phases.json` 的 `metrics`。每轮检查 `prefix_bytes + table_bytes + buffer_bytes = retained` 并核对峰值。`guard_save_ns` 包含第二版申请和序列化时间，`recovery_ns` 包含恢复及重放，第二版合并执行时还包含生成下一枚预测的工作。`recovery_outputs` 统计由合并前向带来的额外输出。各项包含在 `decode_ns` 中，不应再次相加。`rejected` 为第一个不匹配及其未验证尾部之和。计时全部以外部框架和进程内分段记录为准。
+分析从标准组 `on-2S.json` 的实测预算推导 S，并核对同档各组和 4S 双倍关系。自动标定时还核对参考快照大小。框架指定 `--size` 时参考记录的 `largest` 为 0，此时仍按实际预算核验。
 
-### 反序补测
+若 `reverse/` 存在，分析脚本会核对反序两组的输入摘要、每轮 token、阶段记录、缓存限额和峰值，自动生成 `paired-2S.csv` 并打印两对 `off/on` 加速比。四行通过 `group=standard/reverse`、`mode=on/off` 区分。补测不会重复计入标准表。没有该目录时跳过配对分析，目录存在但记录不全时明确报错。
 
-标准实验的 2S 顺序是先 `off` 后 `on`。出现较大的预填充差异后，保留原始结果，另外复测一次相反顺序。在同一终端续跑以下命令，参考与 S 不变。
+**仅当已有标准结果尚未补测时**，使用原模型、线程数、相同绑核条件和同一份框架入口运行下列命令。此处以不绑核、8 线程为例。脚本按 `on → off` 执行，并拒绝覆盖已有目录。
 
 ```sh
-mkdir "$out/reverse"
-budget=$(python3 -c 'import json,sys; print(2*json.load(open(sys.argv[1]))["summary"]["largest"])' "$out/reference.json")
-for mode in on off; do
-    F10_OPT=full F10_MODE=variable AIOT_PROFILE="$PWD/$out/reverse/$mode-2S-phases.json" \
-        taskset -c 5-8,15-18 python3 framework/check.py framework/dev.jsonl \
-        "$out/reverse/$mode-2S.json" "$MODEL" 8 "$budget" "$mode" --ref "$out/reference.json"
-done
+sh solution/reverse.sh "$out" 8
+python3 solution/analyze.py "$out"
 ```
 
 ## 第二版结果
@@ -103,7 +121,7 @@ done
 
 第二版把两档单独用于临时保存和拒绝恢复的总时间分别降低 71.6% 和 75.5%。单次恢复包含纠正后下一步的预测，平均耗时增加，恢复总成本的下降主要来自拒绝次数由 28、29 降为各 8 次。仅复用组在保持原有接受、拒绝量时，临时保存从 2.638 和 3.055 秒缩短到 0.572 和 0.561 秒。
 
-与第一版重测相比，4S 第二版整单累计耗时减少 5.98 秒，解码减少 5.90 秒。2S 标准顺序下，整单累计反而多了 7.44 秒，预填充相差 8.45 秒。4S 变阶与固定二阶的总时间相差约 0.012 秒，没有稳定领先的证据。4S 第二版峰值为 424,459,945 B，接近 425,503,280 B 上限。
+与第一版重测相比，4S 第二版整单累计耗时减少 5.98 秒，解码减少 5.90 秒。2S 标准顺序下，整单累计反而多了 7.44 秒，预填充相差 8.45 秒。4S 第二版峰值为 424,459,945 B，接近 425,503,280 B 上限。
 
 | 顺序 | 实现 | 总耗时 s | 预填充 s | 解码 s | TPOT ms | 临时保存 s | 恢复 s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -113,6 +131,54 @@ done
 | 补测 | 逐 token | 399.84 | 361.33 | 37.61 | 52.26 | — | — |
 
 反序时，两组预填充仅相差 0.02 秒，第二版比逐 token 少用 1.41 秒（0.35%），解码少用 1.49 秒（4.0%）。第二版两次都接受 149/161 个候选、拒绝 8 次，峰值相同。与本次第一版重测的 403.41 秒相比，第二版标准运行多用 7.44 秒，反序补测少用 4.98 秒。顺序和运行时段同时变化，不能据此归因于顺序本身，也不能挑选更快的一次代表全部结果。
+
+### 候选验证耗时和分阶接受率
+
+验证耗时是 `predict_many` 在全部 48 轮中的累计耗时，取自 `groups.csv` 的 `verify_ms`，下表换算为秒。逐阶列出接受数／送验数和接受率，分母包含被丢弃的尾部。没有送验时用“—”表示。总体接受率按 token 数加权。
+
+| 限额 | 实现 | 验证耗时 s | 一阶 | 二阶 | 三阶 | 四阶 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2S | 第一版重测 | 13.547 | 24/43（55.8%） | 43/59（72.9%） | 27/30（90.0%） | 77/83（92.8%） |
+| 2S | 仅复用缓冲区 | 13.551 | 24/43（55.8%） | 43/59（72.9%） | 27/30（90.0%） | 77/83（92.8%） |
+| 2S | 第二版 | 10.825 | 2/2（100.0%） | 43/48（89.6%） | 31/35（88.6%） | 73/76（96.1%） |
+| 2S | 固定二阶 | 9.878 | — | 147/160（91.9%） | — | — |
+| 4S | 第一版重测 | 14.937 | 25/44（56.8%） | 47/63（74.6%） | 29/32（90.6%） | 89/97（91.8%） |
+| 4S | 仅复用缓冲区 | 14.894 | 25/44（56.8%） | 47/63（74.6%） | 29/32（90.6%） | 89/97（91.8%） |
+| 4S | 第二版 | 11.080 | 2/2（100.0%） | 47/52（90.4%） | 34/38（89.5%） | 84/87（96.6%） |
+| 4S | 固定二阶 | 11.015 | — | 165/178（92.7%） | — | — |
+
+两档的第二版都只送验了 2 个一阶候选，不能由这 2 次命中推断一阶普遍可靠。与固定二阶相比，第二版仅在请求 13 和 31 各多接受 1 枚候选。4S 下二者总耗时只差约 0.012 秒，现有证据不足以认定变阶有稳定速度优势。
+
+### 退阶成功与拒绝恢复
+
+下列两例来自本次 4S 第二版记录。输出位置从 0 开始。历史票数由前面各轮已确认输出离线重建，计时和退阶计数取自整轮的 `on-4S-phases.json`。退阶次数按送验候选统计，包括首项出错后丢弃的尾项。
+
+- **请求 14，位置 10。** 四阶上下文 `[3147, 21399, 2129, 5920]` 与其三阶后缀都只有 1 票，低于最低 2 票要求。退到二阶 `[2129, 5920]` 后，3 票都指向 `763`，主模型确认了这枚候选。全轮退阶 3 次，接受 8/10，批量验证 650.60 ms。该轮另一次验证发生拒绝，恢复用时 83.87 ms。
+- **请求 38，位置 18。** 四阶上下文 `[1288, 9819, 763, 19]` 和三阶后缀都无记录，二阶 `[763, 19]` 的 3 票都指向 `22`。主模型实际预测 `92`，程序输出 `92`，丢弃草稿尾项 `15`。快照恢复后把已确认的起始 token 和纠正 token 一起前向，得到 `1710`。全轮退阶 5 次，接受 12/14，批量验证 815.31 ms，恢复 85.80 ms。
+
+在前述结果目录上，可用下面的只读脚本核对这两个位置。它在每轮结束后才用该轮输出更新转移表，仅用于离线分析。
+
+```sh
+PYTHONPATH=framework:. python3 - "$out" <<'PY'
+import json, sys
+from pathlib import Path
+from policy import Baseline
+from runtime import Session
+from solution.transitions import Transitions, key_of
+
+root = Path(sys.argv[1])
+run = json.loads((root / "on-4S.json").read_text(encoding="utf-8"))
+table = Transitions(Session(None, Baseline(run["summary"]["budget"], 8)))
+for rid, record in run["records"].items():
+    tokens = record["tokens"]
+    if rid in ("14", "38"):
+        pos = {"14": 10, "38": 18}[rid]
+        ctx = tokens[:pos]
+        votes = [table.evidence(key_of(ctx, k)) for k in (4, 3, 2)]
+        print(rid, "4/3/2 (candidate, top votes)", votes, "actual", tokens[pos:pos+2])
+    table.learn(tokens)
+PY
+```
 
 ### 冷启动与后续轮次
 
@@ -150,7 +216,7 @@ done
 | 4S | 回退复查 | 100.15 | 98.70 | 10.02 | 8.49 | 37/39 | 1 |
 | 4S | 指定 24 轮 | 106.65 | 103.91 | 21.16 | 18.44 | 91/99 | 5 |
 
-两版要点和命令见上文，第一版的原始说明保留在 `F10-v1` 分支。
+第一版的原始复现说明保留在 `F10-v1` 分支。
 
 ---
 

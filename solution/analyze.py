@@ -28,16 +28,37 @@ def ratio(a, b):
     return a / b if b else None
 
 
-def read_run(root, reference, mode, k):
+def experiment_size(root, reference, expected=None):
+    """With framework --size the reference is run in off mode and largest is zero."""
+    budget = load(root / "on-2S.json")["summary"]["budget"]
+    check(type(budget) is int and budget > 0 and budget % 2 == 0,
+          "on-2S budget must be a positive even integer")
+    size = budget // 2
+    measured = reference["summary"]["largest"]
+    check(type(measured) is int and measured >= 0 and measured in (0, size),
+          "on-2S budget differs from reference calibration")
+    if expected is not None:
+        check(expected == size, f"expected S={expected}, actual S={size}")
+    return size
+
+
+def read_run(root, reference, mode, k, *, size=None):
     label = f"{mode}-{k}S"
     result = load(root / f"{label}.json")
     info, records = result["summary"], result["records"]
-    limit = k * reference["summary"]["largest"]
+    if size is None:
+        size = experiment_size(root, reference)
+    limit = k * size
     check(info["verified"] and result["sha256"] == reference["sha256"], label)
-    check(info["budget"] == limit and info["peak"] <= limit, f"budget {label}")
+    check(type(info["budget"]) is int and info["budget"] == limit
+          and 0 <= info["peak"] <= limit, f"budget {label} in {root}")
     check(info["n"] == 48 and info["task_count"] == 8 and info["batch_size"] == 1
           and not info["gap_ms"], f"workload {label}")
-    check(list(records) == list(reference["records"]), f"order {label}")
+    check(len(records) == info["n"] and list(records) == list(reference["records"]),
+          f"order {label}")
+    peaks = [r["peak"] for r in records.values()]
+    check(0 <= peaks[0] and peaks == sorted(peaks) and peaks[-1] == info["peak"],
+          f"peak {label}")
     phases = [] if mode == "starter" else load(root / f"{label}-phases.json")
     if mode != "starter":
         check([str(p["id"]) for p in phases] == list(records), f"phases {label}")
@@ -140,19 +161,44 @@ def groups(seq):
         yield label, [r for r in seq if r["scenario"] == label]
 
 
+def paired_rows(root, reference, size, standard):
+    """Keep supplementary turns separate so the standard totals never double-count."""
+    reverse = root / "reverse"
+    if not reverse.exists():
+        return []
+    for mode in ("on", "off"):
+        for tail in (".json", "-phases.json"):
+            path = reverse / f"{mode}-2S{tail}"
+            check(path.is_file(), f"incomplete reverse pair: missing {path}")
+    pairs = [aggregate(standard[mode], "standard") for mode in ("on", "off")]
+    for mode in ("on", "off"):
+        # Use the parent's reference and budget even when the supplementary
+        # files agree with each other but belong to another experiment.
+        seq = read_run(reverse, reference, mode, 2, size=size)
+        pairs.append(aggregate(seq, "reverse"))
+    return pairs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("results", type=Path)
-    root = ap.parse_args().results
+    ap.add_argument("--size", type=int, help="optional expected S in bytes (cross-check only)")
+    args = ap.parse_args()
+    root = args.results
     ref = load(root / "reference.json")
     data = Path(__file__).resolve().parents[1] / "framework" / "dev.jsonl"
     check(hashlib.sha256(data.read_bytes()).hexdigest() == ref["sha256"], "input hash")
     check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48, "reference")
+    size = experiment_size(root, ref, args.size)
+    print(f"S={size} B, 2S={2*size} B, 4S={4*size} B")
     turns, stats, orders = [], [], []
+    standard = {}
     for k in (2, 4):
         controls = {}
         for mode in ("off", "starter", "fixed2", "v1", "pool", "on"):
-            seq = read_run(root, ref, mode, k)
+            seq = read_run(root, ref, mode, k, size=size)
+            if k == 2 and mode in ("on", "off"):
+                standard[mode] = seq
             turns.extend(seq)
             for group, rows in groups(seq):
                 row = aggregate(rows, group)
@@ -172,9 +218,16 @@ def main():
                         a = sum(r[f"accepted_{j}"] for r in rows)
                         orders.append(dict(budget=f"{k}S", mode=mode, group=group, order=j,
                                            proposed=n, accepted=a, acceptance=ratio(a, n)))
+    pairs = paired_rows(root, ref, size, standard)
     export(root / "turns.csv", turns)
     export(root / "groups.csv", stats)
     export(root / "orders.csv", orders)
+    if pairs:
+        export(root / "paired-2S.csv", pairs)
+        for on, off in zip(pairs[::2], pairs[1::2]):
+            print(f'2S {on["group"]}: off/on = {off["total_s"] / on["total_s"]:.4f}x')
+    else:
+        print("No reverse/ directory. Skipped paired-2S.csv.")
 
 
 if __name__ == "__main__":
