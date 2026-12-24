@@ -110,6 +110,15 @@ class ScriptCPU:
             raise ValueError("invalid threads")
 
 
+class DriftingCPU(ScriptCPU):
+    """批量前向返回不可信预测并扰动状态，用于验证恢复快照+逐 token 重放。"""
+
+    def predict_many(self, ids, pos):
+        out = super().predict_many(ids, pos)
+        self.state.extend([99] * len(ids))
+        return tuple(251 for _ in out)
+
+
 def make_cpu(scripts):
     cpu = ScriptCPU()
     for i, (text, output) in enumerate(scripts):
@@ -227,9 +236,10 @@ class F10Tests(unittest.TestCase):
         self.assertEqual(tokens, ref)
         self.assertEqual(len(tokens[2]), 3)
         self.assertEqual(tokens[2], [20, 21, 20])
-        self.assertEqual(metrics[2]["f10_proposed"], 1)  # 候选 + bonus 恰好覆盖剩余额度
-        self.assertEqual(metrics[2]["f10_accepted"], 1)
-        self.assertEqual(metrics[2]["f10_bonus_tokens"], 1)
+        self.assertEqual(metrics[2]["f10_proposed"], 2)  # 候选直接覆盖剩余额度
+        self.assertEqual(metrics[2]["f10_accepted"], 2)
+        self.assertEqual(metrics[2]["f10_replay_tokens"], 2)
+        self.assertEqual(metrics[2]["f10_single_feeds"], 0)
         self.assertEqual(tokens[1][-1], 0)  # EOG 被接受后立即停止
 
     def test_variable_order_backoff_and_fixed_order(self):
@@ -297,6 +307,26 @@ class F10Tests(unittest.TestCase):
         self.assertGreater(metrics[0]["f10_table_bytes"], 0)
         for peak in peaks.values():
             self.assertLessEqual(peak, 1000)
+
+    def test_batch_drift_is_neutralized_by_restore_and_replay(self):
+        # 即使批量前向给出错误预测并扰动状态，也应恢复快照后逐 token 确认并产出参考输出。
+        scripts = [("drift1", [10, 11, 10, 11, 10]), ("drift2", [10, 11, 10, 11, 10])]
+        ref, _ = self.baseline(scripts)
+        cpu = DriftingCPU()
+        for i, (text, output) in enumerate(scripts):
+            cpu.add(text, output, i)
+        requests = make_requests(scripts)
+        with env(F10_MODE="adaptive", F10_MAX_ORDER=4, F10_DRAFT_LEN=6,
+                 F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5):
+            session, tokens, _, metrics, _ = run_all(
+                lambda c: Implementation(c, Policy(1 << 20, 8)), cpu, requests)
+        self.assertEqual(tokens, ref)
+        second = metrics[1]
+        self.assertGreater(second["f10_proposed"], 0)
+        self.assertGreater(second["f10_accepted"], 0)
+        self.assertEqual(second["f10_batch_accepted"], 0)
+        self.assertEqual(second["f10_single_feeds"] + second["f10_replay_tokens"],
+                         second["f10_generated"] - 1)
 
     def test_long_input_gate_disables_speculation(self):
         scripts = [("gate1", [10, 11, 10, 11, 10]), ("gate2", [10, 11, 10, 11, 10])]
