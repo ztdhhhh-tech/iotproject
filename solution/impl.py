@@ -1,9 +1,25 @@
-"""F10 跨轮变阶语言模型辅助解码（第一版：验证研究假设）。
+"""F10 跨轮变阶语言模型辅助解码（第二版：按实测结果改为尾部批量验证）。
 
-只使用前面各轮已经确认的输出更新多阶 token 转移计数。解码时从最高阶开始
-查找上下文，支持次数或置信度不足就退到更短阶；计数表按固定容量记账，超限
-时淘汰最久未用的统计。候选串交给主模型用 predict_many 一次验证，部分接受
-时恢复快照并只重放已接受的部分。
+第一版实测：跨轮 1–4 阶转移计数在目标请求上接受率 1.000，但本课程版 Qwen4
+的批量前向存在两个限制：(1) 批量后的模型状态与逐 token 前向不同，不能直接
+接着做逐 token 生成；(2) 批量对最后一个位置的预测也可能与逐 token 不同
+（公开集请求 38 的最后一个 token 即出现偏差）。因此第一版恢复快照并逐 token
+重放已接受候选，重放次数与基线相同，批量验证、快照保存/恢复全部变成额外
+开销，整体没有加速。第二版据此改为：
+
+- 只在候选串完整覆盖本轮剩余输出（达到 limit 或命中 EOG）时调用
+  predict_many；输入 pending + 候选前 n-1 个 token，逐位核对全部 n 个
+  预测，全部一致时直接发出这 n 个已核对的 token，不再恢复快照或逐 token
+  重放——本轮结束后状态会被清空。未核对的预测（例如模型额外给出的 bonus）
+  一律不直接发出。
+- 批量长度受 F10_MAX_BATCH 限制（默认 8）；更长或不能完整收尾的候选只做
+  转移表查找、不发起验证/快照（记入 skipped 指标），避免第一版在非尾部位置
+  付出的无效开销。
+- 批量被拒时恢复到验证前快照，用逐 token feed 依次确认已接受部分并取得
+  下一 token；输出与无缓存参考逐 token 一致。
+
+只使用前面各轮已经确认的输出更新多阶 token 转移计数；不读取、不索引本轮
+输入或历史输入，也不解析 JSON。
 
 环境变量用于对照实验：
   F10_MODE=adaptive|fixed|off   默认 adaptive；off 关闭改动走逐 token 生成；
@@ -12,8 +28,11 @@
   F10_DRAFT_LEN                 单次候选最大长度，默认 6
   F10_MIN_SUPPORT               某一阶被采用所需的支持次数，默认 4
   F10_MIN_CONF                  最高票候选所需的最低占比，默认 0.9
-  F10_MAX_INPUT                 允许投机的输入 token 上限，默认 512；更长的
-                                输入保存/恢复状态代价高，只做逐 token 生成
+  F10_TAIL_MIN                  尾部批量至少要处理的 token 数，默认 3；
+                                更短的尾部批量可能抵不过快照与验证开销
+  F10_MAX_BATCH                 单次 predict_many 的最大批量，默认 8
+  F10_MAX_INPUT                 允许投机的输入 token 上限，默认 2048；第二版
+                                每个有效尾部只快照一次，长日志也可尾部投机
 """
 import os
 import time
@@ -165,7 +184,9 @@ class Implementation(Session):
         self.draft_len = _env_int("F10_DRAFT_LEN", 6, 1, 64)
         self.min_support = _env_int("F10_MIN_SUPPORT", 4, 1, 1000)
         self.min_conf = _env_float("F10_MIN_CONF", 0.9, 0.0, 1.0)
-        self.max_input = _env_int("F10_MAX_INPUT", 512, 1, 4096)
+        self.tail_min = _env_int("F10_TAIL_MIN", 3, 2, 64)
+        self.max_batch = _env_int("F10_MAX_BATCH", 8, 2, 512)
+        self.max_input = _env_int("F10_MAX_INPUT", 2048, 1, 4096)
         self.arena = 0
         self.table = None
         if self.mode != "off" and self.budget > 0:
@@ -185,19 +206,17 @@ class Implementation(Session):
                 )
 
     def _draft(self, history, max_tokens):
+        """从当前输出前缀查表生成候选，返回 [(token, order), ...]。"""
         draft = []
-        orders = {}
         for _ in range(max_tokens):
             hit = self.table.predict(history)
             if hit is None:
                 break
-            token, order = hit[0], hit[1]
-            draft.append(token)
-            orders[order] = orders.get(order, 0) + 1
-            history.append(token)
-            if self.cpu.eog(token):
+            draft.append((hit[0], hit[1]))
+            history.append(hit[0])
+            if self.cpu.eog(hit[0]):
                 break
-        return draft, orders
+        return draft
 
     def decode(self, req, token, pos, emit_token):
         if self.table is None:
@@ -220,6 +239,7 @@ class Implementation(Session):
         verify_calls = verify_full = verify_reject = 0
         verify_tokens = verify_ns = snapshot_ns = restore_ns = replay_ns = 0
         snapshot_calls = replay_tokens = single_feeds = bonus_tokens = 0
+        direct_tokens = skipped_calls = skipped_tokens = 0
         order_hist = {}
 
         while True:
@@ -229,23 +249,44 @@ class Implementation(Session):
             if self.cpu.eog(pending) or emitted >= limit:
                 break
             remaining = limit - emitted
-            max_draft = min(self.draft_len, remaining)
-            draft, used_orders = (self._draft(list(output), max_draft)
-                                  if speculate and max_draft > 0 else ([], {}))
+            draft = (self._draft(list(output), min(self.draft_len, remaining))
+                     if speculate and remaining > 0 else [])
             if not draft:
                 pending = self.cpu.feed([pending], feed_pos)
                 feed_pos += 1
                 single_feeds += 1
                 continue
-            for order, count in used_orders.items():
-                order_hist[str(order)] = order_hist.get(str(order), 0) + count
-            proposed += len(draft)
-            ids = [pending] + draft
-            n = len(ids)
-            if feed_pos + n > 4096:
-                raise ValueError("invalid candidate run")
 
-            # 主模型批量核对候选（用于统计验证耗时与批量接受率）。
+            # 只在候选串覆盖本轮剩余输出（含 EOG）时投机：所有发出的 token
+            # 都必须与候选逐位核对过，不能直接信任未对照的 bonus 预测。
+            plan = None
+            if self.cpu.eog(draft[-1][0]):
+                d = len(draft)
+                if self.tail_min <= d <= self.max_batch:
+                    plan = draft
+            elif len(draft) >= remaining and self.tail_min <= remaining <= self.max_batch:
+                plan = draft[:remaining]
+
+            if plan is None:
+                # 不能收尾的候选不验证、不保存快照，直接逐 token 生成。
+                skipped_calls += 1
+                skipped_tokens += len(draft)
+                pending = self.cpu.feed([pending], feed_pos)
+                feed_pos += 1
+                single_feeds += 1
+                continue
+
+            tokens = [item[0] for item in plan]
+            for _, order in plan:
+                order_hist[str(order)] = order_hist.get(str(order), 0) + 1
+            proposed += len(tokens)
+            # 输入 pending + 候选前 n-1 个 token，得到 n 个预测；最后一个预测
+            # 正是候选第 n 个 token 的逐位核对结果。
+            ids = [pending] + tokens[:-1]
+            batch_n = len(tokens)
+            assert len(ids) == batch_n
+
+            # 先在验证前保存快照；被拒时才有办法恢复正确的逐 token 状态。
             tick = clock()
             snapshot = self.cpu.save(self.cpu.size())
             snapshot_ns += clock() - tick
@@ -255,15 +296,28 @@ class Implementation(Session):
             preds = self.cpu.predict_many(ids, feed_pos)
             verify_ns += clock() - tick
             verify_calls += 1
-            verify_tokens += n
-            d = len(draft)
-            bacc = 0
-            while bacc < d and draft[bacc] == preds[bacc]:
-                bacc += 1
-            batch_accepted += bacc
+            verify_tokens += len(ids)
 
-            # 本模型的循环状态在批量前向与逐 token 前向间存在差异；恢复快照后
-            # 用逐 token 前向确认已接受部分，保证状态和输出与无缓存参考一致。
+            matched = 0
+            while matched < batch_n and preds[matched] == tokens[matched]:
+                matched += 1
+            batch_accepted += matched
+
+            if matched == batch_n:
+                # 全接受且恰好收尾：候选已逐位核对，可直接发出，本轮状态随后清空。
+                accepted += matched
+                verify_full += 1
+                for tok in preds[:batch_n]:
+                    emit_token(tok)
+                    output.append(tok)
+                    emitted += 1
+                    direct_tokens += 1
+                    if self.cpu.eog(tok) or emitted >= limit:
+                        break
+                break
+
+            # 批量验证被拒：恢复快照，用逐 token 前向确认已接受部分并取下一 token。
+            verify_reject += 1
             tick = clock()
             self.cpu.restore(snapshot, feed_pos)
             restore_ns += clock() - tick
@@ -273,15 +327,15 @@ class Implementation(Session):
             acc = 0
             next_pending = None
             stopped = False
-            for i in range(d):
+            for i in range(len(tokens)):
                 tick = clock()
                 nxt = self.cpu.feed([fed], pos)
                 replay_ns += clock() - tick
                 replay_tokens += 1
                 pos += 1
-                if nxt == draft[i]:
+                if nxt == tokens[i]:
                     acc += 1
-                    tok = draft[i]
+                    tok = tokens[i]
                     emit_token(tok)
                     output.append(tok)
                     emitted += 1
@@ -296,12 +350,10 @@ class Implementation(Session):
             if stopped:
                 break
             if next_pending is not None:
-                verify_reject += 1
                 pending = next_pending
                 feed_pos = pos
             else:
-                verify_full += 1
-                bonus_tokens += 1
+                # 逐 token 确认了全部候选，补取模型给出的下一 token。
                 tick = clock()
                 pending = self.cpu.feed([fed], pos)
                 replay_ns += clock() - tick
@@ -322,8 +374,11 @@ class Implementation(Session):
             "f10_verify_reject_calls": verify_reject,
             "f10_verify_tokens": verify_tokens,
             "f10_bonus_tokens": bonus_tokens,
+            "f10_direct_tokens": direct_tokens,
             "f10_single_feeds": single_feeds,
             "f10_replay_tokens": replay_tokens,
+            "f10_skipped_calls": skipped_calls,
+            "f10_skipped_tokens": skipped_tokens,
             "f10_verify_ns": verify_ns,
             "f10_snapshot_ns": snapshot_ns,
             "f10_snapshot_calls": snapshot_calls,

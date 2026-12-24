@@ -1,5 +1,7 @@
 """F10 跨轮变阶语言模型辅助解码：本地边界测试（无需模型权重）。
 
+第二版默认只在候选能覆盖本轮结尾时做尾部批量验证；测试覆盖尾部直出、
+拒绝回退重放、漂移/错误预测恢复、收尾截断、跳过非尾部候选与固定阶退路。
 运行：python3 solution/test_f10.py
 """
 import os
@@ -20,7 +22,8 @@ from solution.impl import BOS, Implementation, Policy, VariableOrderTable
 @contextmanager
 def env(**values):
     keys = ("F10_MODE", "F10_MAX_ORDER", "F10_FIXED_ORDER", "F10_DRAFT_LEN",
-            "F10_MIN_SUPPORT", "F10_MIN_CONF", "F10_MAX_INPUT")
+            "F10_MIN_SUPPORT", "F10_MIN_CONF", "F10_TAIL_MIN", "F10_MAX_BATCH",
+            "F10_MAX_INPUT")
     saved = {k: os.environ.get(k) for k in keys}
     try:
         for k in keys:
@@ -119,8 +122,18 @@ class DriftingCPU(ScriptCPU):
         return tuple(251 for _ in out)
 
 
-def make_cpu(scripts):
-    cpu = ScriptCPU()
+class LastWrongCPU(ScriptCPU):
+    """前 n-1 个预测正确、最后一个预测错误，模拟真实模型尾部 bonus 漂移。"""
+
+    def predict_many(self, ids, pos):
+        out = list(super().predict_many(ids, pos))
+        if out:
+            out[-1] = 999
+        return tuple(out)
+
+
+def make_cpu(scripts, cls=ScriptCPU):
+    cpu = cls()
     for i, (text, output) in enumerate(scripts):
         cpu.add(text, output, i)
     return cpu
@@ -162,65 +175,147 @@ class F10Tests(unittest.TestCase):
         session, tokens, _, _, _ = run_all(lambda c: Session(c, Baseline(4096, 8)), cpu, requests)
         return tokens, requests
 
-    def impl_run(self, scripts, limits=None, budget=1 << 20, **options):
-        cpu = make_cpu(scripts)
+    def impl_run(self, scripts, limits=None, budget=1 << 20, cpu_cls=ScriptCPU, **options):
+        cpu = make_cpu(scripts, cpu_cls)
         requests = make_requests(scripts, limits)
         with env(**options):
             session, tokens, reused, metrics, peaks = run_all(
                 lambda c: Implementation(c, Policy(budget, 8)), cpu, requests)
         return session, tokens, reused, metrics, peaks, requests
 
-    def test_full_accept_with_bonus(self):
-        # 第一轮积累重复模式的计数；第二轮相同输出应全部接受并带回 EOG bonus。
-        scripts = [("full1", [10, 11, 10, 11, 10]), ("full2", [10, 11, 10, 11, 10])]
-        ref, _ = self.baseline(scripts)
+    def test_tail_eog_full_accept_emits_directly(self):
+        scripts = [("eogtail1", [10, 11, 12, 13, 14, 15]),
+                   ("eogtail2", [10, 11, 12, 13, 14, 15])]
+        limits = [16, 10]
+        ref, _ = self.baseline(scripts, limits)
         session, tokens, _, metrics, peaks, _ = self.impl_run(
-            scripts, F10_MODE="adaptive", F10_MAX_ORDER=4,
-            F10_DRAFT_LEN=4, F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5)
+            scripts, limits, F10_MODE="adaptive", F10_MAX_ORDER=4,
+            F10_DRAFT_LEN=6, F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
         self.assertEqual(tokens, ref)
         first, second = metrics[0], metrics[1]
         self.assertEqual(first["f10_proposed"], 0)
         self.assertEqual(first["f10_verify_calls"], 0)
         self.assertGreater(first["f10_table_entries"], 0)
         self.assertGreater(second["f10_proposed"], 0)
-        self.assertGreater(second["f10_accepted"], 0)
-        self.assertEqual(second["f10_rejected"], 0)
-        self.assertEqual(second["f10_verify_reject_calls"], 0)
+        self.assertEqual(second["f10_accepted"], second["f10_proposed"])
+        self.assertEqual(second["f10_verify_calls"], 1)
         self.assertEqual(second["f10_verify_full_calls"], 1)
-        self.assertEqual(second["f10_bonus_tokens"], 1)
-        self.assertEqual(tokens[1][-1], 0)  # EOG
+        self.assertEqual(second["f10_verify_reject_calls"], 0)
+        self.assertEqual(second["f10_snapshot_calls"], 1)
+        self.assertEqual(second["f10_replay_tokens"], 0)
+        self.assertEqual(second["f10_single_feeds"], 0)
+        self.assertEqual(second["f10_bonus_tokens"], 0)  # EOG 本身作为候选被确认
+        self.assertEqual(second["f10_direct_tokens"], second["f10_proposed"])
+        self.assertEqual(tokens[1][-1], 0)
         self.assertGreater(second["f10_table_bytes"], 0)
         self.assertLessEqual(second["f10_table_bytes"], second["f10_table_arena"])
         self.assertLessEqual(second["f10_table_arena"], (1 << 20) // 4)
         for peak in peaks.values():
             self.assertLessEqual(peak, 1 << 20)
 
-    def test_partial_and_first_rejection_rollback(self):
-        # 第一轮训练出交替模式；第二轮在中途改为新读数，应先接受再拒绝并回滚。
-        # 第三轮第二个 token 就偏离，验证 acc=0 的首次拒绝与恢复。
-        scripts = [
-            ("rej1", [10, 11, 10, 11, 10, 11, 10, 11]),
-            ("rej2", [10, 11, 10, 11, 50, 51, 52]),
-            ("rej3", [10, 88, 89]),
-        ]
-        ref, _ = self.baseline(scripts)
-        session, tokens, _, metrics, peaks, _ = self.impl_run(
-            scripts, F10_MODE="adaptive", F10_MAX_ORDER=4,
-            F10_DRAFT_LEN=4, F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5)
+    def test_tail_limit_full_cover_emits_directly(self):
+        scripts = [("limit1", [10, 11, 12, 13, 14, 15, 16, 17]),
+                   ("limit2", [10, 11, 12, 13, 14, 15, 16, 17])]
+        limits = [16, 6]
+        ref, _ = self.baseline(scripts, limits)
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, limits, F10_MODE="adaptive", F10_DRAFT_LEN=6,
+            F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
         self.assertEqual(tokens, ref)
         second = metrics[1]
-        self.assertGreater(second["f10_accepted"], 0)
-        self.assertGreater(second["f10_rejected"], 0)
+        self.assertEqual(len(tokens[1]), 6)
+        self.assertEqual(second["f10_verify_calls"], 1)
+        self.assertEqual(second["f10_verify_full_calls"], 1)
+        self.assertEqual(second["f10_bonus_tokens"], 0)
+        self.assertEqual(second["f10_direct_tokens"], 5)
+        self.assertEqual(second["f10_replay_tokens"], 0)
+        self.assertEqual(second["f10_single_feeds"], 0)
+        # 候选完整覆盖剩余 5 个 token，逐个与批量预测核对后全部直达
+        self.assertEqual(second["f10_proposed"], 5)
+        self.assertEqual(second["f10_accepted"], 5)
+        self.assertEqual(second["f10_rejected"], 0)
+
+    def test_unverified_last_prediction_is_not_emitted(self):
+        # 批量前向最后一个预测漂移时，必须回退到逐 token 前向，不能直接发出未核对 token。
+        scripts = [("last1", [10, 11, 12, 13, 14, 15]),
+                   ("last2", [10, 11, 12, 13, 14, 15])]
+        limits = [16, 6]
+        ref, _ = self.baseline(scripts, limits)
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, limits, cpu_cls=LastWrongCPU, F10_MODE="adaptive",
+            F10_DRAFT_LEN=6, F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
+        self.assertEqual(tokens, ref)
+        second = metrics[1]
+        self.assertEqual(second["f10_proposed"], 5)
+        self.assertEqual(second["f10_batch_accepted"], 4)
         self.assertEqual(second["f10_verify_reject_calls"], 1)
-        self.assertEqual(second["f10_replay_tokens"], 1 + second["f10_accepted"])
+        self.assertEqual(second["f10_direct_tokens"], 0)
+        self.assertEqual(second["f10_accepted"], 5)
+        self.assertEqual(second["f10_replay_tokens"], 5)
+        self.assertEqual(second["f10_single_feeds"], 0)
+
+    def test_tail_rejection_restores_and_replays_sequentially(self):
+        scripts = [("rejtail1", [10, 11, 12, 13, 14, 15]),
+                   ("rejtail2", [10, 11, 12, 13, 14, 15]),
+                   ("rejtail3", [10, 11, 12, 13, 14, 19])]
+        limits = [16, 16, 7]
+        ref, _ = self.baseline(scripts, limits)
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, limits, F10_MODE="adaptive", F10_DRAFT_LEN=6,
+            F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
+        self.assertEqual(tokens, ref)
         third = metrics[2]
-        self.assertEqual(third["f10_accepted"], 0)
-        self.assertGreater(third["f10_verify_reject_calls"], 0)
-        self.assertGreater(third["f10_rejected"], 0)
-        self.assertGreaterEqual(third["f10_replay_tokens"], 1)
-        # 拒绝恢复后仍能续写并产出与无缓存参考相同的全部 token
-        for peak in peaks.values():
-            self.assertLessEqual(peak, 1 << 20)
+        self.assertEqual(tokens[2], [10, 11, 12, 13, 14, 19, 0])
+        self.assertEqual(third["f10_verify_calls"], 1)
+        self.assertEqual(third["f10_verify_reject_calls"], 1)
+        self.assertEqual(third["f10_direct_tokens"], 0)
+        self.assertEqual(third["f10_batch_accepted"], 4)
+        self.assertEqual(third["f10_accepted"], 4)
+        self.assertEqual(third["f10_rejected"], third["f10_proposed"] - 4)
+        # 恢复快照后逐 token 重放 pending + 4 个已接受候选，再回到逐 token 生成
+        self.assertEqual(third["f10_replay_tokens"], 5)
+        self.assertGreaterEqual(third["f10_single_feeds"], 1)
+
+    def test_non_tail_draft_is_skipped_without_verify_or_snapshot(self):
+        scripts = [("skip1", [10, 11, 12, 13, 14, 15]),
+                   ("skip2", [10, 11, 12, 13, 14, 15])]
+        limits = [16, 16]
+        ref, _ = self.baseline(scripts, limits)
+        # 候选长度限制为 1，剩余额度大于 2 时无法收尾，应全部跳过
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, limits, F10_MODE="adaptive", F10_DRAFT_LEN=1,
+            F10_TAIL_MIN=3, F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
+        self.assertEqual(tokens, ref)
+        second = metrics[1]
+        self.assertGreater(second["f10_skipped_calls"], 0)
+        self.assertGreater(second["f10_skipped_tokens"], 0)
+        self.assertEqual(second["f10_proposed"], 0)
+        self.assertEqual(second["f10_verify_calls"], 0)
+        self.assertEqual(second["f10_snapshot_calls"], 0)
+        self.assertEqual(second["f10_direct_tokens"], 0)
+        self.assertEqual(second["f10_replay_tokens"], 0)
+        self.assertEqual(second["f10_single_feeds"], second["f10_generated"] - 1)
+
+    def test_batch_drift_with_wrong_predictions_still_matches_reference(self):
+        # 批量前向返回错误预测并扰动状态，也应恢复快照后逐 token 确认并产出参考输出。
+        scripts = [("drift1", [10, 11, 12, 13, 14, 15]),
+                   ("drift2", [10, 11, 12, 13, 14, 15])]
+        limits = [16, 10]
+        ref, _ = self.baseline(scripts, limits)
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, limits, cpu_cls=DriftingCPU, F10_MODE="adaptive",
+            F10_MAX_ORDER=4, F10_DRAFT_LEN=6, F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
+        self.assertEqual(tokens, ref)
+        second = metrics[1]
+        self.assertEqual(second["f10_proposed"], 6)
+        self.assertEqual(second["f10_batch_accepted"], 0)
+        self.assertEqual(second["f10_verify_reject_calls"], 1)
+        self.assertEqual(second["f10_direct_tokens"], 0)
+        self.assertEqual(second["f10_accepted"], second["f10_proposed"])
+        self.assertEqual(second["f10_replay_tokens"], 6)
+        self.assertEqual(second["f10_single_feeds"], 0)
+        self.assertEqual(second["f10_single_feeds"] + second["f10_replay_tokens"],
+                         second["f10_generated"] - 1)
 
     def test_eog_draft_and_limit_truncation(self):
         scripts = [
@@ -228,18 +323,22 @@ class F10Tests(unittest.TestCase):
             ("eog2", [20, 21, 20, 21, 20]),
             ("eog3", [20, 21, 20, 21, 20]),
         ]
-        limits = [12, 12, 3]
+        limits = [12, 12, 4]
         ref, _ = self.baseline(scripts, limits)
-        session, tokens, _, metrics, _, _ = self.impl_run(
+        _, tokens, _, metrics, _, _ = self.impl_run(
             scripts, limits, F10_MODE="adaptive", F10_MAX_ORDER=4,
             F10_DRAFT_LEN=4, F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5)
         self.assertEqual(tokens, ref)
-        self.assertEqual(len(tokens[2]), 3)
-        self.assertEqual(tokens[2], [20, 21, 20])
-        self.assertEqual(metrics[2]["f10_proposed"], 2)  # 候选直接覆盖剩余额度
-        self.assertEqual(metrics[2]["f10_accepted"], 2)
-        self.assertEqual(metrics[2]["f10_replay_tokens"], 2)
-        self.assertEqual(metrics[2]["f10_single_feeds"], 0)
+        self.assertEqual(len(tokens[2]), 4)
+        self.assertEqual(tokens[2], [20, 21, 20, 21])
+        third = metrics[2]
+        self.assertEqual(third["f10_verify_calls"], 1)
+        self.assertEqual(third["f10_verify_full_calls"], 1)
+        self.assertEqual(third["f10_proposed"], 3)
+        self.assertEqual(third["f10_accepted"], 3)
+        self.assertEqual(third["f10_bonus_tokens"], 0)
+        self.assertEqual(third["f10_direct_tokens"], 3)
+        self.assertEqual(min(limits), 4)
         self.assertEqual(tokens[1][-1], 0)  # EOG 被接受后立即停止
 
     def test_variable_order_backoff_and_fixed_order(self):
@@ -275,6 +374,15 @@ class F10Tests(unittest.TestCase):
         tie.add_sequence([7, 2])
         self.assertIsNone(tie.predict([7]))
 
+        # fixed 模式走固定阶表且输出仍与参考一致
+        scripts = [("fixed1", [10, 11, 12, 13]), ("fixed2", [10, 11, 12, 13])]
+        ref, _ = self.baseline(scripts, [8, 8])
+        _, tokens, _, metrics, _, _ = self.impl_run(
+            scripts, [8, 8], F10_MODE="fixed", F10_FIXED_ORDER=2,
+            F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
+        self.assertEqual(tokens, ref)
+        self.assertIn("f10_proposed", metrics[1])
+
     def test_table_capacity_and_lru_eviction(self):
         table = VariableOrderTable(200, max_order=2, min_support=1, min_conf=0.0)
         for i in range(60):
@@ -290,8 +398,7 @@ class F10Tests(unittest.TestCase):
         scripts = [("cold1", [10, 11, 10, 11, 10]), ("cold2", [10, 11, 10, 11, 10])]
         ref, _ = self.baseline(scripts)
 
-        _, tokens, _, metrics, _, _ = self.impl_run(
-            scripts, F10_MODE="off")
+        _, tokens, _, metrics, _, _ = self.impl_run(scripts, F10_MODE="off")
         self.assertEqual(tokens, ref)
         self.assertNotIn("f10_proposed", metrics[0])
         self.assertNotIn("f10_proposed", metrics[1])
@@ -304,40 +411,24 @@ class F10Tests(unittest.TestCase):
         self.assertLessEqual(session.used, session.peak)
         self.assertEqual(metrics[0]["f10_table_entries_start"], 0)
         self.assertEqual(metrics[0]["f10_proposed"], 0)
+        self.assertEqual(metrics[0]["f10_verify_calls"], 0)
+        self.assertEqual(metrics[0]["f10_snapshot_calls"], 0)
         self.assertGreater(metrics[0]["f10_table_bytes"], 0)
         for peak in peaks.values():
             self.assertLessEqual(peak, 1000)
 
-    def test_batch_drift_is_neutralized_by_restore_and_replay(self):
-        # 即使批量前向给出错误预测并扰动状态，也应恢复快照后逐 token 确认并产出参考输出。
-        scripts = [("drift1", [10, 11, 10, 11, 10]), ("drift2", [10, 11, 10, 11, 10])]
-        ref, _ = self.baseline(scripts)
-        cpu = DriftingCPU()
-        for i, (text, output) in enumerate(scripts):
-            cpu.add(text, output, i)
-        requests = make_requests(scripts)
-        with env(F10_MODE="adaptive", F10_MAX_ORDER=4, F10_DRAFT_LEN=6,
-                 F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5):
-            session, tokens, _, metrics, _ = run_all(
-                lambda c: Implementation(c, Policy(1 << 20, 8)), cpu, requests)
-        self.assertEqual(tokens, ref)
-        second = metrics[1]
-        self.assertGreater(second["f10_proposed"], 0)
-        self.assertGreater(second["f10_accepted"], 0)
-        self.assertEqual(second["f10_batch_accepted"], 0)
-        self.assertEqual(second["f10_single_feeds"] + second["f10_replay_tokens"],
-                         second["f10_generated"] - 1)
-
     def test_long_input_gate_disables_speculation(self):
         scripts = [("gate1", [10, 11, 10, 11, 10]), ("gate2", [10, 11, 10, 11, 10])]
         ref, _ = self.baseline(scripts)
-        session, tokens, _, metrics, _, _ = self.impl_run(
+        _, tokens, _, metrics, _, _ = self.impl_run(
             scripts, F10_MODE="adaptive", F10_MAX_INPUT=4,
             F10_MAX_ORDER=4, F10_DRAFT_LEN=4, F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5)
         self.assertEqual(tokens, ref)
         self.assertEqual(metrics[1]["f10_speculate"], 0)
         self.assertEqual(metrics[1]["f10_proposed"], 0)
-        self.assertGreater(metrics[1]["f10_table_entries"], 0)
+        self.assertEqual(metrics[1]["f10_verify_calls"], 0)
+        self.assertEqual(metrics[1]["f10_snapshot_calls"], 0)
+        self.assertGreater(metrics[1]["f10_table_bytes"], 0)
 
     def test_small_budget_never_speculates(self):
         # 预算只够统计表 arena，没有快照空间时仍须逐 token 正确输出。
@@ -345,9 +436,11 @@ class F10Tests(unittest.TestCase):
         ref, _ = self.baseline(scripts)
         session, tokens, _, metrics, peaks, _ = self.impl_run(
             scripts, budget=64, F10_MODE="adaptive", F10_MAX_ORDER=4,
-            F10_DRAFT_LEN=4, F10_MIN_SUPPORT=2, F10_MIN_CONF=0.5)
+            F10_DRAFT_LEN=4, F10_MIN_SUPPORT=1, F10_MIN_CONF=0.5)
         self.assertEqual(tokens, ref)
         self.assertLessEqual(session.peak, 64)
+        for peak in peaks.values():
+            self.assertLessEqual(peak, 64)
 
 
 if __name__ == "__main__":
