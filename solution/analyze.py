@@ -8,6 +8,12 @@ import statistics
 from pathlib import Path
 
 
+MODES = ("off", "starter", "fixed2", "v2", "no-position", "no-protect", "no-gain", "on")
+V3_SUMS = ("gain_trials", "gain_skips", "shortened", "shadow_checked", "shadow_hits",
+           "protected", "hot_switch", "revisit", "protection_skips", "corroborated",
+           "recent_pairs", "extensions", "truncated", "predicted_steps")
+
+
 def check(test, msg):
     if not test:
         raise ValueError(msg)
@@ -52,7 +58,8 @@ def read_run(root, reference, mode, k, *, size=None):
     check(info["verified"] and result["sha256"] == reference["sha256"], label)
     check(type(info["budget"]) is int and info["budget"] == limit
           and 0 <= info["peak"] <= limit, f"budget {label} in {root}")
-    check(info["n"] == 48 and info["task_count"] == 8 and info["batch_size"] == 1
+    check(info["n"] == reference["summary"]["n"]
+          and info["task_count"] == reference["summary"]["task_count"] and info["batch_size"] == 1
           and not info["gap_ms"], f"workload {label}")
     check(len(records) == info["n"] and list(records) == list(reference["records"]),
           f"order {label}")
@@ -90,16 +97,37 @@ def read_run(root, reference, mode, k, *, size=None):
                     if mode == "fixed2":
                         check(m[f"{field}_2"] == m[field], f"fixed order {label} {key}")
                 if "opt" in m:
-                    expected = {"pool": "pool", "v1": "legacy"}.get(mode, "full")
+                    expected = "full"
+                    if "disabled" in m:
+                        setting = "all" if mode == "v2" else mode[3:] if mode.startswith("no-") else "none"
+                        check(m["disabled"] == setting, f"wrong ablation {label} {key}")
+                        check(m["gain_trials"] == m["batches"] + m["budget_skips"] + m["gain_skips"]
+                              and m["protection_skips"] <= m["budget_skips"]
+                              and m["shadow_hits"] <= m["shadow_checked"]
+                              and m["verify1_calls"] + m["verify2_calls"] == m["batches"]
+                              and m["recover0_calls"] + m["recover1_calls"] == m["restores"]
+                              and m["verify1_ns"] + m["verify2_ns"] == m["verify_ns"]
+                              and m["reuse_ns"] + m["allocate_ns"] == m["guard_save_ns"],
+                              f"decision accounting {label} {key}")
+                        if setting in ("position", "all"):
+                            check(not (m["position_bytes"] or m["recent_pairs"] or m["extensions"]),
+                                  f"position active {label}")
+                        if setting in ("protect", "all"):
+                            check(not m["protected"], f"protection active {label}")
+                        if setting in ("gain", "all"):
+                            check(not (m["gain_bytes"] or m["gain_skips"] or m["shortened"]),
+                                  f"gain active {label}")
+                    else:
+                        check(mode == "v2", f"not a V3 runner {label}")
                     check(m["opt"] == expected, f"option {label} {key}")
                     check(m["buffer_allocs"] + m["buffer_hits"] == m["batches"]
                           and m["restores"] + m["terminal_rejects"] == m["mismatches"]
                           and m["recovery_outputs"] == (m["restores"] if expected == "full" else 0)
                           and m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
-                          and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] == m["retained"],
+                          and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] + m.get("gain_bytes", 0) == m["retained"],
                           f"rollback accounting {label} {key}")
                 else:
-                    check(mode == "v1", f"missing V2 instrumentation {label}")
+                    raise ValueError(f"missing metrics {label}")
                 row.update(m)
         seq.append(row)
     return seq
@@ -142,6 +170,12 @@ def aggregate(seq, name):
             row["buffer_peak_bytes"] = max(col("buffer_bytes"))
             for field in ("guard_restore", "recovery_feed", "skip"):
                 row[field+"_ms"] = total(field+"_ns")/1e6
+        if "disabled" in seq[0]:
+            for key in V3_SUMS:
+                row[key] = total(key)
+            row["decision_ms"] = total("decision_ns")/1e6
+            row["position_bytes"] = max(col("position_bytes"))
+            row["gain_bytes"] = max(col("gain_bytes"))
     return row
 
 
@@ -188,14 +222,14 @@ def main():
     ref = load(root / "reference.json")
     data = Path(__file__).resolve().parents[1] / "framework" / "dev.jsonl"
     check(hashlib.sha256(data.read_bytes()).hexdigest() == ref["sha256"], "input hash")
-    check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48, "reference")
+    check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48 and ref["summary"]["task_count"] == 8, "reference")
     size = experiment_size(root, ref, args.size)
     print(f"S={size} B, 2S={2*size} B, 4S={4*size} B")
     turns, stats, orders = [], [], []
     standard = {}
     for k in (2, 4):
         controls = {}
-        for mode in ("off", "starter", "fixed2", "v1", "pool", "on"):
+        for mode in MODES:
             seq = read_run(root, ref, mode, k, size=size)
             if k == 2 and mode in ("on", "off"):
                 standard[mode] = seq
@@ -212,7 +246,7 @@ def main():
                 if group == "all":
                     print(k, mode, "verified", "total_s", round(row["total_s"], 3),
                           "accepted/proposed", row.get("accepted"), row.get("proposed"))
-                if mode in ("on", "fixed2", "v1", "pool"):
+                if "proposed" in row:
                     for j in range(1, 5):
                         n = sum(r[f"proposed_{j}"] for r in rows)
                         a = sum(r[f"accepted_{j}"] for r in rows)
@@ -222,6 +256,12 @@ def main():
     export(root / "turns.csv", turns)
     export(root / "groups.csv", stats)
     export(root / "orders.csv", orders)
+    if (root / "extra").is_dir():
+        if __package__:
+            from .supplement import audit
+        else:
+            from supplement import audit
+        audit(root / "extra", size)
     if pairs:
         export(root / "paired-2S.csv", pairs)
         for on, off in zip(pairs[::2], pairs[1::2]):

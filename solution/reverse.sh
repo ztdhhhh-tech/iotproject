@@ -20,7 +20,7 @@ PY
 mkdir "$out/reverse"
 for mode in on off; do
     stem="$out/reverse/$mode-2S"
-    F10_OPT=full F10_MODE=variable AIOT_PROFILE="${stem}-phases.json" \
+    F10_OPT=full F10_DISABLE=none F10_MODE=variable AIOT_PROFILE="${stem}-phases.json" \
         python3 framework/check.py framework/dev.jsonl "${stem}.json" \
         "$model" "$threads" "$budget" "$mode" --ref "$out/reference.json"
 done

@@ -12,6 +12,6 @@ for k in 2 4; do
 a,b = (json.load(open(p)) for p in sys.argv[1:])
 assert a["sha256"] == b["sha256"] and b["summary"]["verified"] and a["summary"]["n"] == 48
 print(b["summary"]["budget"])' "$ref" "$out/on-${k}S.json")
-    F10_MODE=fixed2 AIOT_PROFILE="${stem}-phases.json" python3 framework/check.py \
+    F10_OPT=full F10_DISABLE=none F10_MODE=fixed2 AIOT_PROFILE="${stem}-phases.json" python3 framework/check.py \
         framework/dev.jsonl "${stem}.json" "$MODEL" "$threads" "$budget" on --ref "$ref"
 done

@@ -55,7 +55,7 @@ class ToyCPU:
 
 
 def session(answer=(), budget=2**20, opt="full", **kw):
-    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt):
+    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none"):
         return Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
 
 
@@ -73,7 +73,7 @@ def evaluate(answer, history, limit=None, **kw):
     s.metrics = {}
     s.decode(SimpleNamespace(limit=limit or len(answer)), answer[0], 10, emit)
     assert out == answer, (out, answer)
-    assert s.used == s.table.bytes + s.buffer.charge and s.peak <= s.budget
+    assert s.used == s.aux_bytes + s.buffer.charge and s.peak <= s.budget
     m = s.metrics
     assert m["accepted"] + m["rejected"] == m["proposed"]
     assert m["mismatches"] + m["discarded"] == m["rejected"]
@@ -145,7 +145,7 @@ class Tests(unittest.TestCase):
         s = session()
         m = dict(buffer_hits=0, buffer_allocs=0, allocated_bytes=0,
                  buffer_drops=0, guard_evictions=0)
-        t = s.table.bytes
+        t = s.aux_bytes
         self.assertTrue(s.buffer.acquire(s, 128, m))
         first = s.buffer.data
         self.assertTrue(s.buffer.acquire(s, 130, m))
@@ -167,7 +167,7 @@ class Tests(unittest.TestCase):
         s.save_cache(None, (1, 2))
         self.assertEqual(s.buffer.charge, 0)
         self.assertEqual(s.metrics["prefix_reclaims"], 1)
-        self.assertEqual(s.used, s.table.bytes + len(s.blocks[(1, 2)]))
+        self.assertEqual(s.used, s.aux_bytes + len(s.blocks[(1, 2)]))
         self.assertFalse(s.buffer.acquire(s, 400000, m))
         self.assertIn((1, 2), s.blocks)
 

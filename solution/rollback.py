@@ -21,7 +21,7 @@ class RollbackBuffer:
             return True
         sizes = session.policy.sizes
         protected = sizes[next(reversed(sizes))] if sizes else 0
-        available = session.budget - session.table.bytes - protected
+        available = session.budget - session.aux_bytes - protected
         if n + HEADER > available:
             return False
         if self.charge:

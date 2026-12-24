@@ -16,7 +16,7 @@ if [ ! -f "${MODEL:-}" ] || [ ! -r "$MODEL" ]; then
 fi
 MODEL=$(realpath "$MODEL")
 threads=${THREADS:-8}
-export MODEL F10_MODE=variable F10_OPT=full
+export MODEL F10_MODE=variable F10_OPT=full F10_DISABLE=none
 
 run_cpu() {
     if [ -n "${CPU_SET:-}" ]; then
@@ -27,7 +27,7 @@ run_cpu() {
 }
 
 mkdir -p build results
-work=$(mktemp -d "$PWD/results/f10-v2-XXXXXXXX")
+work=$(mktemp -d "$PWD/results/f10-v3-XXXXXXXX")
 out="$work/full"
 echo "Results: $out"
 python3 framework --verify
@@ -35,27 +35,28 @@ python3 framework --verify
 run_cpu python3 framework --quick --threads "$threads" --out "$work/quick"
 run_cpu python3 -B solution/check_batch.py --threads "$threads" --probe 3
 
-# Export the measured V1 commit and link it against the same CPU libraries.
-rev=cafbc88bd0a27a49d2520a94b49ff71c5498f767
-unset F10_V1_RUNNER
+# Export the measured V2 commit and link it against the same CPU libraries.
+rev=fff5675924a8dd1932cba40db58a1c4b025b16be
+unset F10_V2_RUNNER
 if git cat-file -e "$rev^{commit}" 2>/dev/null; then
-    v1=$(mktemp -d "$PWD/build/f10-v1-XXXXXXXX")
-    git archive "$rev" | tar -xf - -C "$v1"
+    v2=$(mktemp -d "$PWD/build/f10-v2-XXXXXXXX")
+    git archive "$rev" | tar -xf - -C "$v2"
     if [ -z "${LLAMA_SRC:-}" ] && [ -z "${LLAMA_LIB:-}" ]; then
         backend=$(python3 -B framework/backend.py)
         LLAMA_SRC="$backend/source"
         LLAMA_LIB="$backend/compiled/bin"
     fi
     export LLAMA_SRC LLAMA_LIB
-    (cd "$v1" && python3 framework --build)
-    export F10_V1_RUNNER="$v1/framework/runner"
-    echo "V1: $rev" | tee "$work/v1-source.txt"
+    (cd "$v2" && python3 framework --build)
+    export F10_V2_RUNNER="$v2/framework/runner"
+    echo "V2: $rev" | tee "$work/v2-source.txt"
 else
-    echo "V1: legacy compatibility mode (no V1 Git history)" | tee "$work/v1-source.txt" >&2
+    echo "V2: V3 ablations-off compatibility mode (no V2 Git history)" | tee "$work/v2-source.txt" >&2
 fi
 
 run_cpu python3 framework --threads "$threads" --out "$out" "$@"
 run_cpu sh solution/controls.sh "$out" "$threads"
 run_cpu sh solution/reverse.sh "$out" "$threads"
+run_cpu python3 -B solution/supplement.py "$out" --threads "$threads"
 python3 solution/analyze.py "$out" "$@"
 echo "Results: $out"

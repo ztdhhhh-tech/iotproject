@@ -1,11 +1,13 @@
-"""F10 V2: confidence-aware drafting, reusable snapshots and fused recovery."""
+"""F10 V3: position-aware drafting, bounded rollback and online benefit estimates."""
 import os
 from time import perf_counter_ns as clock
 
 from policy import Baseline
 from runtime import Session
 from solution.rollback import RollbackBuffer
-from solution.transitions import MAX_ORDER, ROW, Transitions
+from solution.transitions import HEADER, MAX_ORDER, ROW
+from solution.history import History
+from solution.gain import Benefit
 
 
 class Policy(Baseline):
@@ -19,22 +21,54 @@ class Implementation(Session):
         self.opt = os.getenv("F10_OPT", "full")
         if self.opt not in ("full", "pool", "legacy"):
             raise ValueError("F10_OPT must be full, pool or legacy")
-        self.table = Transitions(self)
+        self.disabled = os.getenv("F10_DISABLE", "none")
+        if self.disabled not in ("none", "position", "protect", "gain", "all"):
+            raise ValueError("unknown F10_DISABLE")
+        active = self.opt == "full" and self.disabled != "all"
+        self.protect = active and self.disabled != "protect"
+        self.hot_hits = self.window = 0
+        self.table = History(self, active and self.disabled != "position")
+        self.gain = Benefit(self, active and self.disabled != "gain")
+        self.aux_bytes = self.table.bytes + self.gain.bytes
         self.buffer = RollbackBuffer()
 
+    def restore_cache(self, req, matched):
+        if self.protect:
+            if matched == next(reversed(self.policy.sizes)):
+                self.hot_hits += 1
+            else:
+                # A non-MRU hit is direct evidence of a return to an older key.
+                self.hot_hits = 0
+                self.window = 2
+                self.metrics["revisit"] = 1
+        super().restore_cache(req, matched)
+
     def save_cache(self, req, key):
-        # The base cache may evict older prefixes. Scratch must never prevent
-        # retaining the incoming prefix even after all older prefixes are gone.
-        if (self.buffer.charge and key not in self.blocks
-                and self.cpu.size() + self.table.bytes + self.buffer.charge > self.budget):
-            self.buffer.release(self)
-            self.metrics["prefix_reclaims"] = 1
+        if key not in self.blocks:
+            size = self.cpu.size()
+            room = self.budget - self.aux_bytes - size
+            if self.protect and self.blocks and self.hot_hits >= 2:
+                recent = next(reversed(self.policy.sizes))
+                keep = self.policy.sizes[recent]
+                if keep <= room:
+                    self.window = 2
+                    self.metrics["hot_switch"] = 1
+            self.hot_hits = 0
+            # On pressure, protect the two most recent coexisting snapshots,
+            # including the incoming prefix. Ordinary LRU still chooses victims.
+            if self.window and self.blocks:
+                keep = self.policy.sizes[next(reversed(self.policy.sizes))]
+                if keep <= room:
+                    room -= keep
+            if self.buffer.charge and self.buffer.charge > room:
+                self.buffer.release(self)
+                self.metrics["prefix_reclaims"] = 1
         super().save_cache(req, key)
 
     def reserve_fresh(self, n, m):
         sizes = self.policy.sizes
         protected = sizes[next(reversed(sizes))] if sizes else 0
-        if n + self.table.bytes + protected > self.budget:
+        if n + self.aux_bytes + protected > self.budget:
             return False
         while self.used + n > self.budget:
             self.evict(next(iter(sizes)))
@@ -60,23 +94,35 @@ class Implementation(Session):
         end = clock()
         m["recovery_feed_ns"] += end - tick
         m["recovery_ns"] += end - start
+        self.observe(m, "recover" + str(len(accepted)), end-start)
         m["restores"] += 1
         if fused:
             emit(nxt)
             output.append(nxt)
             m["recovery_outputs"] += 1
 
+    @staticmethod
+    def observe(m, name, elapsed):
+        m[name+"_calls"] += 1
+        m[name+"_ns"] += elapsed
+
     def verify_draft(self, output, pos, draft, orders, limit, emit, m):
         seed = output[-1]  # confirmed, still pending
         start = clock()
         n = self.cpu.size()
         fresh = self.opt == "legacy"
+        if m["protected"] and n+HEADER > self.budget-self.used+self.buffer.charge:
+            m["protection_skips"] += 1
+            m["skip_ns"] += clock() - start
+            return False
+        hits = m["buffer_hits"]
         if not n or not (self.reserve_fresh(n, m) if fresh else self.buffer.acquire(self, n, m)):
             m["skip_ns"] += clock() - start
             return False
         try:
             guard = self.cpu.save(n) if fresh else self.buffer.write(self.cpu, n)
             saved = clock()
+            self.observe(m, "reuse" if m["buffer_hits"] > hits else "allocate", saved-start)
             m["guard_save_ns"] += saved - start
             m["guard_peak"] = max(m["guard_peak"], n)
             m["written_bytes"] += n
@@ -85,7 +131,9 @@ class Implementation(Session):
                 m["allocated_bytes"] += n
             start = clock()
             preds = self.cpu.predict_many([seed] + draft, pos)
-            m["verify_ns"] += clock() - start
+            elapsed = clock() - start
+            self.observe(m, "verify" + str(len(draft)), elapsed)
+            m["verify_ns"] += elapsed
             m["batches"] += 1
             m["proposed"] += len(draft)
             for j, k in enumerate(orders):
@@ -122,7 +170,17 @@ class Implementation(Session):
 
     def decode(self, req, token, pos, emit_token):
         m = self.metrics
-        m.setdefault("prefix_reclaims", 0)
+        for field in ("prefix_reclaims", "hot_switch", "revisit"):
+            m.setdefault(field, 0)
+        for name in ("verify1", "verify2", "recover0", "recover1", "allocate", "reuse"):
+            m[name+"_calls"] = m[name+"_ns"] = 0
+        m.update(disabled=self.disabled, protected=int(self.window > 0), protection_skips=0,
+                 gain_bytes=self.gain.bytes, position_bytes=self.table.position_bytes,
+                 recent_pairs=0, truncated=0, extensions=0, corroborated=0,
+                 gain_trials=0, gain_skips=0, shortened=0, predicted_steps=0.0,
+                 shadow_checked=0, shadow_hits=0, decision_ns=0, estimated_step_ns=0)
+        self.window = max(0, self.window-1)
+        pending = []
         m.update(fixed=self.fixed, opt=self.opt, history=self.table.round,
                  table_bytes=self.table.bytes, entries_before=self.table.live,
                  proposed=0, accepted=0, rejected=0, discarded=0, mismatches=0,
@@ -140,30 +198,44 @@ class Implementation(Session):
         output = [token]
         while len(output) < req.limit and not self.cpu.eog(output[-1]):
             start = clock()
-            draft, orders = self.table.draft(output, req.limit-len(output)-1,
-                                              self.fixed, self.cpu.eog)
-            reason = None
-            if draft and self.opt == "full" and not self.fixed:
-                reason = self.table.risk(output, draft[0], orders[0])
+            draft, orders, source, reason = self.table.propose(
+                output, req.limit-len(output)-1, self.fixed, self.cpu.eog,
+                getattr(req, "turn", 1), m, screen=self.opt == "full")
             m["draft_ns"] += clock() - start
-            pending = pos + len(output) - 1
-            if draft and not reason:
-                if self.verify_draft(output, pending, draft, orders, req.limit, emit_token, m):
+            at = len(output)
+            if draft:
+                start = clock()
+                fresh = self.buffer.data is None or len(self.buffer.data) < self.cpu.size()
+                length, gain = self.gain.choose(source, draft, fresh, self.cpu.eog)
+                m["decision_ns"] += clock() - start
+                m["gain_trials"] += 1
+                m["gain_skips"] += int(not length)
+                m["shortened"] += int(0 < length < len(draft))
+                sent = length and self.verify_draft(
+                    output, pos+len(output)-1, draft[:length], orders[:length],
+                    req.limit, emit_token, m)
+                if self.gain.bytes:
+                    # The number of confirmed tokens can change during verification.
+                    pending.append((at, draft, source, length if sent else 0))
+                if sent:
+                    m["predicted_steps"] += gain
                     continue
-                m["budget_skips"] += 1
+                if length:
+                    m["budget_skips"] += 1
             else:
                 m[reason or "misses"] += 1
             start = clock()
-            actual = self.cpu.feed([output[-1]], pending)
+            actual = self.cpu.feed([output[-1]], pos+at-1)
             m["serial_ns"] += clock() - start
             m["serial_steps"] += 1
             emit_token(actual)
             output.append(actual)
 
         start = clock()
+        self.gain.finish(output, pending, m)
         m["expired"], m["evicted"] = self.table.learn(output)
         m.update(update_ns=clock()-start, generated=len(output), entries=self.table.live,
                  live_bytes=self.table.live * ROW.size, retained=self.used,
                  buffer_bytes=self.buffer.charge, prefix_bytes=sum(self.policy.sizes.values()))
-        if self.used != m["prefix_bytes"] + self.buffer.charge + self.table.bytes:
+        if self.used != m["prefix_bytes"] + self.buffer.charge + self.aux_bytes:
             raise RuntimeError("unbalanced snapshot budget")
