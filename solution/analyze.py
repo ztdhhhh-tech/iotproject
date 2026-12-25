@@ -8,7 +8,9 @@ import statistics
 from pathlib import Path
 
 
-MODES = ("off", "starter", "fixed2", "v3", "old-cache", "old-gain", "no-gain", "on")
+MODES = ("off", "starter", "fixed2", "v4", "serial", "recheck", "no-gain", "on")
+SAFETY_COUNTS = ("probe_calls", "probe_widths", "probe_failures", "batch_errors",
+                 "scalar_batches", "scalar_rejections", "recovery_steps")
 V3_SUMS = ("gain_trials", "gain_skips", "shortened", "shadow_checked", "shadow_hits",
            "protected", "hot_switch", "revisit", "protection_skips", "corroborated",
            "recent_pairs", "extensions", "truncated", "predicted_steps")
@@ -32,6 +34,60 @@ def export(path, rows):
 
 def ratio(a, b):
     return a / b if b else None
+
+
+def skip_v4(root):
+    """Dropping the unsafe comparison must be visible in both the input and the report."""
+    marker = root / "skip-v4.txt"
+    if not marker.exists():
+        return ""
+    reason = marker.read_text(encoding="utf-8").strip()
+    check(reason, "skip-v4.txt must give a reason")
+    check(not any(root.glob("v4-*.json")), "skip-v4.txt conflicts with V4 records")
+    return reason
+
+
+def check_safety(m, mode, label, previous=None):
+    """A historical V4 control cannot be substituted for a V5 safety mode."""
+    if mode == "v4":
+        check("safety" not in m, f"expected original V4 {label}")
+        return
+    safety = mode if mode in ("serial", "recheck") else "auto"
+    check(m.get("safety") == safety and m.get("backend_state") in ("pending", "ready", "serial")
+          and isinstance(m.get("probe_reason"), str), f"incorrect V5 control {label}")
+    for field in SAFETY_COUNTS + ("probe_ns", "probe_peak", "safety_bytes"):
+        check(type(m.get(field)) is int and m[field] >= 0, f"invalid {field} {label}")
+    check(m["probe_failures"] <= m["probe_calls"] <= 1
+          and m["probe_widths"] <= 2 * m["probe_calls"], f"probe accounting {label}")
+    check(m["batch_errors"] <= m["scalar_batches"] <= m["batches"]
+          and m["scalar_rejections"] <= m["scalar_batches"], f"scalar accounting {label}")
+    if safety == "serial":
+        check(m["backend_state"] == "serial" and m["scalar_batches"] == m["batches"] and not m["probe_calls"]
+              and not m["batch_errors"], f"forced serial execution {label}")
+    if m["probe_failures"] or m["batch_errors"]:
+        check(m["backend_state"] == "serial", f"failed backend still enabled {label}")
+    if previous == "serial":
+        check(m["backend_state"] == "serial" and not m["probe_calls"]
+              and not m["batch_errors"], f"serial fallback reopened {label}")
+    if m["backend_state"] == "ready" and (safety == "recheck" or previous != "ready"):
+        check(m["probe_widths"] == 2, f"missing qualification {label}")
+    if m["backend_state"] == "pending" or m["probe_failures"] or previous == "serial":
+        check(m["scalar_batches"] == m["batches"], f"unverified batch {label}")
+
+
+def check_rollback(m, label):
+    # When a backend call fails, its guard was already acquired before scalar retry.
+    if "recovery_steps" in m:
+        check(m["recovery_steps"] == m["replay_tokens"] + m["recovery_outputs"],
+              f"recovery steps {label}")
+    check(m["buffer_allocs"] + m["buffer_hits"] + m.get("scalar_batches", 0)
+          == m["batches"] + m.get("batch_errors", 0)
+          and m["restores"] + m["terminal_rejects"] + m.get("scalar_rejections", 0)
+          == m["mismatches"]
+          and m["recovery_outputs"] == m["restores"]
+          and m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
+          and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] + m["gain_bytes"]
+          + m.get("safety_bytes", 0) == m["retained"], f"rollback accounting {label}")
 
 
 def experiment_size(root, reference, expected=None):
@@ -96,54 +152,31 @@ def read_run(root, reference, mode, k, *, size=None):
                           f"order counts {label} {key}")
                     if mode == "fixed2":
                         check(m[f"{field}_2"] == m[field], f"fixed order {label} {key}")
-                if "opt" in m:
-                    expected = "full"
-                    if "disabled" in m:
-                        setting = "gain" if mode == "no-gain" else "none"
-                        if "ablate" in m:
-                            expected_opt = {"v3":"both", "old-cache":"cache",
-                                            "old-gain":"decision"}.get(mode, "none")
-                            check(m["ablate"] == expected_opt and
-                                  m["admission"] == (mode not in ("v3","old-cache")) and
-                                  m["adaptive"] == (mode not in ("v3","old-gain","no-gain")),
-                                  f"incorrect V4 control {label} {key}")
-                            for field in ("accepted","proposed","batches","mismatches","verify_ns",
-                                          "guard_save_ns","recovery_ns"):
-                                check(sum(met[field] for met in m["by_source"].values()) == m[field],
-                                      f"source total {field} {label} {key}")
-                            for met in m["by_source"].values():
-                                check(met["opportunities"] == met["batches"]+met["budget"]+met["skips"],
-                                      f"source opportunities {label} {key}")
-                        else:
-                            check(mode == "v3", f"unexpected V3 control {label} {key}")
-                        check(m["disabled"] == setting, f"wrong ablation {label} {key}")
-                        check(m["gain_trials"] == m["batches"] + m["budget_skips"] + m["gain_skips"]
-                              and m["protection_skips"] <= m["budget_skips"]
-                              and m["shadow_hits"] <= m["shadow_checked"]
-                              and m["verify1_calls"] + m["verify2_calls"] == m["batches"]
-                              and m["recover0_calls"] + m["recover1_calls"] == m["restores"]
-                              and m["verify1_ns"] + m["verify2_ns"] == m["verify_ns"]
-                              and m["reuse_ns"] + m["allocate_ns"] == m["guard_save_ns"],
-                              f"decision accounting {label} {key}")
-                        if setting in ("position", "all"):
-                            check(not (m["position_bytes"] or m["recent_pairs"] or m["extensions"]),
-                                  f"position active {label}")
-                        if setting in ("protect", "all"):
-                            check(not m["protected"], f"protection active {label}")
-                        if setting in ("gain", "all"):
-                            check(not (m["gain_bytes"] or m["gain_skips"] or m["shortened"]),
-                                  f"gain active {label}")
-                    else:
-                        raise ValueError(f"not a V3/V4 runner {label}")
-                    check(m["opt"] == expected, f"option {label} {key}")
-                    check(m["buffer_allocs"] + m["buffer_hits"] == m["batches"]
-                          and m["restores"] + m["terminal_rejects"] == m["mismatches"]
-                          and m["recovery_outputs"] == (m["restores"] if expected == "full" else 0)
-                          and m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
-                          and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] + m.get("gain_bytes", 0) == m["retained"],
-                          f"rollback accounting {label} {key}")
-                else:
-                    raise ValueError(f"missing metrics {label}")
+                where = f"{label} id={key}"
+                check(m.get("opt") == "full" and m.get("ablate") == "none"
+                      and m.get("disabled") == ("gain" if mode == "no-gain" else "none")
+                      and m["admission"] and m["adaptive"] == (mode != "no-gain"),
+                      f"incorrect control {where}")
+                check_safety(m, mode, where, seq[-1].get("backend_state") if seq else None)
+                check_rollback(m, where)
+                for field in ("accepted", "proposed", "batches", "mismatches", "verify_ns",
+                              "guard_save_ns", "recovery_ns"):
+                    check(sum(met[field] for met in m["by_source"].values()) == m[field],
+                          f"source total {field} {where}")
+                for met in m["by_source"].values():
+                    check(met["opportunities"] == met["batches"]+met["budget"]+met["skips"],
+                          f"source opportunities {where}")
+                check(m["gain_trials"] == m["batches"] + m["budget_skips"] + m["gain_skips"]
+                      and m["protection_skips"] <= m["budget_skips"]
+                      and m["shadow_hits"] <= m["shadow_checked"]
+                      and m["verify1_calls"] + m["verify2_calls"] == m["batches"]
+                      and m["recover0_calls"] + m["recover1_calls"] == m["restores"]
+                      and m["verify1_ns"] + m["verify2_ns"] == m["verify_ns"]
+                      and m["reuse_ns"] + m["allocate_ns"] == m["guard_save_ns"],
+                      f"decision accounting {where}")
+                if mode == "no-gain":
+                    check(not (m["gain_bytes"] or m["gain_skips"] or m["shortened"]),
+                          f"gain active {where}")
                 row.update({k:v for k,v in m.items() if k != "by_source"})
         seq.append(row)
     return seq
@@ -196,6 +229,15 @@ def aggregate(seq, name):
             for field in ("early_switch","grace","reclaimed_bytes"):
                 row[field] = total(field)
             row["max_guard_shortfall"] = max(col("guard_shortfall"))
+        if "safety" in seq[0]:
+            for field in SAFETY_COUNTS:
+                row[field] = total(field)
+            row.update(safety=seq[0]["safety"], backend_state=seq[-1]["backend_state"],
+                       probe_ms=total("probe_ns")/1e6, probe_peak=max(col("probe_peak")),
+                       probe_reason=" | ".join(dict.fromkeys(filter(None, col("probe_reason")))),
+                       safety_bytes=max(col("safety_bytes")),
+                       batch_verifications=total("batches")-total("scalar_batches"),
+                       serial_turns=col("backend_state").count("serial"))
     return row
 
 
@@ -215,21 +257,35 @@ def groups(seq):
         yield label, [r for r in seq if r["scenario"] == label]
 
 
-def paired_rows(root, reference, size, standard):
-    """Keep supplementary turns separate so the standard totals never double-count."""
-    reverse = root / "reverse"
-    if not reverse.exists():
+def paired_rows(root, reference, size, standard, k=2):
+    """Use the original reference and S for both additional pairs."""
+    reverse, third = root / "reverse", root / "pair-3"
+    if not reverse.exists() and not third.exists():
         return []
-    for mode in ("on", "off"):
-        for tail in (".json", "-phases.json"):
-            path = reverse / f"{mode}-2S{tail}"
-            check(path.is_file(), f"incomplete reverse pair: missing {path}")
-    pairs = [aggregate(standard[mode], "standard") for mode in ("on", "off")]
-    for mode in ("on", "off"):
-        # Use the parent's reference and budget even when the supplementary
-        # files agree with each other but belong to another experiment.
-        seq = read_run(reverse, reference, mode, 2, size=size)
-        pairs.append(aggregate(seq, "reverse"))
+    for folder in (reverse, third):
+        for mode in ("on", "off"):
+            for tail in (".json", "-phases.json"):
+                path = folder / f"{mode}-{k}S{tail}"
+                check(path.is_file(), f"incomplete {folder.name} pair: missing {path}")
+    pairs = []
+    for i, folder in enumerate((root, reverse, third), 1):
+        order = ("on", "off") if i == 2 else ("off", "on")
+        row = dict(budget=f"{k}S", pair=i, order="-".join(order))
+        for mode in order:
+            seq = standard[mode] if i == 1 else read_run(folder, reference, mode, k, size=size)
+            stats = aggregate(seq, "all")
+            row[f"{mode}_s"] = stats["total_s"]
+            row[f"{mode}_decode_ms"] = stats["decode_ms"]
+            row[f"{mode}_peak_bytes"] = stats["peak_bytes"]
+            if mode == "on":
+                for field in ("safety", "backend_state", "probe_failures", "batch_errors",
+                              "scalar_batches", "batch_verifications"):
+                    row[field] = stats[field]
+        row["off_over_on"] = row["off_s"] / row["on_s"]
+        pairs.append(row)
+    median = statistics.median(row["off_over_on"] for row in pairs)
+    for row in pairs:
+        row["median_off_over_on"] = median
     return pairs
 
 
@@ -245,13 +301,18 @@ def main():
     check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48 and ref["summary"]["task_count"] == 8, "reference")
     size = experiment_size(root, ref, args.size)
     print(f"S={size} B, 2S={2*size} B, 4S={4*size} B")
+    omitted = skip_v4(root)
+    if omitted:
+        print(f"WARNING: V4 comparison skipped (skip-v4.txt): {omitted}")
     turns, stats, orders, sources = [], [], [], []
-    standard = {}
+    paired = {}
     for k in (2, 4):
-        controls = {}
+        controls, standard = {}, {}
         for mode in MODES:
+            if mode == "v4" and omitted:
+                continue
             seq = read_run(root, ref, mode, k, size=size)
-            if k == 2 and mode in ("on", "off"):
+            if mode in ("on", "off"):
                 standard[mode] = seq
             turns.extend(seq)
             if "ablate" in seq[0]:
@@ -261,6 +322,7 @@ def main():
                                             source=source, **metrics))
             for group, rows in groups(seq):
                 row = aggregate(rows, group)
+                row["v4_omission"] = omitted
                 if mode == "off":
                     controls[group] = row
                 base = controls[group]
@@ -277,7 +339,7 @@ def main():
                         a = sum(r[f"accepted_{j}"] for r in rows)
                         orders.append(dict(budget=f"{k}S", mode=mode, group=group, order=j,
                                            proposed=n, accepted=a, acceptance=ratio(a, n)))
-    pairs = paired_rows(root, ref, size, standard)
+        paired[k] = paired_rows(root, ref, size, standard, k)
     export(root / "sources.csv", sources)
     export(root / "turns.csv", turns)
     export(root / "groups.csv", stats)
@@ -288,12 +350,14 @@ def main():
         else:
             from supplement import audit
         audit(root / "extra", size)
-    if pairs:
-        export(root / "paired-2S.csv", pairs)
-        for on, off in zip(pairs[::2], pairs[1::2]):
-            print(f'2S {on["group"]}: off/on = {off["total_s"] / on["total_s"]:.4f}x')
-    else:
-        print("No reverse/ directory. Skipped paired-2S.csv.")
+    for k, pairs in paired.items():
+        if pairs:
+            export(root / f"paired-{k}S.csv", pairs)
+            for row in pairs:
+                print(f'{k}S pair {row["pair"]} ({row["order"]}) off/on = {row["off_over_on"]:.5f}x')
+            print(f'{k}S median off/on = {pairs[0]["median_off_over_on"]:.5f}x')
+        else:
+            print(f"No supplementary pairs for {k}S. Skipped paired-{k}S.csv.")
 
 
 if __name__ == "__main__":

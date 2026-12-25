@@ -89,7 +89,7 @@ class FourthVersion(unittest.TestCase):
                 self.assertEqual(m["adaptive"],flag not in ("decision","both"))
                 for f in ("accepted","proposed","mismatches","verify_ns","recovery_ns","guard_save_ns"):
                     self.assertEqual(m[f],sum(a[f] for a in m["by_source"].values()))
-                self.assertEqual(m["retained"],m["prefix_bytes"]+m["gain_bytes"]+m["buffer_bytes"]+m["table_bytes"])
+                self.assertEqual(m["retained"],m["prefix_bytes"]+m["gain_bytes"]+m["buffer_bytes"]+m["table_bytes"]+m["safety_bytes"])
 
 
 if __name__ == "__main__":

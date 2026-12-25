@@ -56,7 +56,13 @@ class ToyCPU:
 
 def session(answer=(), budget=2**20, opt="full", **kw):
     with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none", F10_ABLATE="none"):
-        return Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
+        s = Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
+        # These isolated decode tests intentionally skip the prefill callback.
+        # End-to-end qualification is exercised in test_v5.py.
+        if s.gate.data is not None:
+            from solution.safety import READY
+            s.gate.data[0] = READY
+        return s
 
 
 def evaluate(answer, history, limit=None, **kw):

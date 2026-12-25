@@ -1,4 +1,4 @@
-"""F10 V4: joint prefix and rollback admission, evidence-aware verification."""
+"""F10 V5: qualify short batches and verify drafts serially on unsafe backends."""
 import os
 from time import perf_counter_ns as clock
 
@@ -8,6 +8,7 @@ from solution.rollback import RollbackBuffer
 from solution.transitions import HEADER, MAX_ORDER, ROW
 from solution.history import History
 from solution.gain import AdaptiveBenefit, Benefit
+from solution.safety import BackendGate
 
 
 class Policy(Baseline):
@@ -36,8 +37,25 @@ class Implementation(Session):
         self.table = History(self, active and self.disabled != "position")
         estimator = AdaptiveBenefit if self.adaptive else Benefit
         self.gain = estimator(self, active and self.disabled != "gain")
-        self.aux_bytes = self.table.bytes + self.gain.bytes
+        self.gate = BackendGate(self)
+        self.aux_bytes = self.table.bytes + self.gain.bytes + self.gate.bytes
         self.buffer = RollbackBuffer()
+        self.anchor = None
+        self.boundary = 0
+
+    def tokenize(self, req):
+        self.gate.begin(self.metrics)
+        self.anchor = None
+        self.boundary = 0
+        return super().tokenize(req)
+
+    def prefill(self, req, ids, pos):
+        if pos:
+            self.boundary = pos
+            key, self.anchor = self.anchor, None
+            if key is not None and len(key) == pos:
+                self.gate.qualify(self, key, ids)
+        return super().prefill(req, ids, pos)
 
     def restore_cache(self, req, matched):
         if self.protect:
@@ -50,6 +68,7 @@ class Implementation(Session):
                 self.metrics["revisit"] = 1
                 self.grace = self.cooldown = 0
         super().restore_cache(req, matched)
+        self.anchor = matched
 
     def save_cache(self, req, key):
         if key not in self.blocks:
@@ -82,6 +101,8 @@ class Implementation(Session):
                 self.buffer.release(self)
                 self.metrics["prefix_reclaims"] = 1
         super().save_cache(req, key)
+        if key in self.blocks:
+            self.anchor = key
 
     def reserve_fresh(self, n, m):
         sizes = self.policy.sizes
@@ -94,27 +115,41 @@ class Implementation(Session):
         self.reserve(n)
         return True
 
+    def restore_guard(self, guard, pos, output, m):
+        self.cpu.clear()
+        try:
+            self.cpu.restore(guard, pos)
+        except RuntimeError:
+            # A broken rollback must not carry speculative inputs forward.
+            self.gate.disable()
+            m["probe_reason"] = "guard-restore-error"
+            ids = self.input_tokens
+            self.cpu.clear()
+            self.cpu.feed(ids[:self.boundary], 0)
+            self.cpu.feed(ids[self.boundary:], self.boundary)
+            for i, token in enumerate(output[:pos-len(ids)]):
+                self.cpu.feed([token], len(ids)+i)
+
     def recover(self, guard, pos, seed, accepted, actual, output, emit, m):
         start = clock()
-        fused = self.opt == "full"
-        if not fused:
-            self.cpu.clear()
-        self.cpu.restore(guard, pos)
+        extra = self.opt == "full"
+        self.restore_guard(guard, pos, output, m)
         tick = clock()
         m["guard_restore_ns"] += tick - start
         replay = [seed] + accepted
         m["replay_tokens"] += len(replay)
-        if fused:
-            # At most one accepted draft before a mismatch. Including the actual
-            # correction uses <=3 inputs, the regression-tested CPU width.
+        if extra:
             replay.append(actual)
-        nxt = self.cpu.feed(replay, pos)
+        # predict_many qualification says nothing about multi-input feed.
+        for i, tok in enumerate(replay):
+            nxt = self.cpu.feed([tok], pos+i)
+        m["recovery_steps"] += len(replay)
         end = clock()
         m["recovery_feed_ns"] += end - tick
         m["recovery_ns"] += end - start
         self.observe(m, "recover" + str(len(accepted)), end-start)
         m["restores"] += 1
-        if fused:
+        if extra:
             emit(nxt)
             output.append(nxt)
             m["recovery_outputs"] += 1
@@ -124,7 +159,46 @@ class Implementation(Session):
         m[name+"_calls"] += 1
         m[name+"_ns"] += elapsed
 
+    def record_draft(self, at, draft, orders, elapsed, m):
+        self.observe(m, "verify" + str(len(draft)), elapsed)
+        m["verify_ns"] += elapsed
+        m["batches"] += 1
+        m["proposed"] += len(draft)
+        for j, k in enumerate(orders):
+            m[f"proposed_{k}"] += 1
+            if not self.fixed and k < min(MAX_ORDER, at + j):
+                m["backoffs"] += 1
+
+    def verify_serial(self, output, pos, draft, orders, emit, m, elapsed=0):
+        # Preserve the variable-order proposal and its real acceptance counts.
+        # No draft input is submitted until the previous greedy step confirmed it.
+        m["scalar_batches"] += 1
+        at = len(output)
+        for j in range(len(draft)+1):
+            start = clock()
+            actual = self.cpu.feed([output[-1]], pos+j)
+            elapsed += clock()-start
+            emit(actual)
+            output.append(actual)
+            if j == len(draft):
+                m["bonuses"] += 1
+                break
+            if actual != draft[j]:
+                m["scalar_rejections"] += 1
+                m["mismatches"] += 1
+                m["rejected"] += len(draft)-j
+                m["discarded"] += len(draft)-j-1
+                break
+            m["accepted"] += 1
+            m[f"accepted_{orders[j]}"] += 1
+            if self.cpu.eog(actual):
+                break
+        self.record_draft(at, draft, orders, elapsed, m)
+        return True
+
     def verify_draft(self, output, pos, draft, orders, limit, emit, m):
+        if self.gate.state != "ready":
+            return self.verify_serial(output, pos, draft, orders, emit, m)
         seed = output[-1]  # confirmed, still pending
         start = clock()
         n = self.cpu.size()
@@ -150,16 +224,18 @@ class Implementation(Session):
                 m["buffer_allocs"] += 1
                 m["allocated_bytes"] += n
             start = clock()
-            preds = self.cpu.predict_many([seed] + draft, pos)
-            elapsed = clock() - start
-            self.observe(m, "verify" + str(len(draft)), elapsed)
-            m["verify_ns"] += elapsed
-            m["batches"] += 1
-            m["proposed"] += len(draft)
-            for j, k in enumerate(orders):
-                m[f"proposed_{k}"] += 1
-                if not self.fixed and k < min(MAX_ORDER, len(output) + j):
-                    m["backoffs"] += 1
+            try:
+                preds = self.cpu.predict_many([seed] + draft, pos)
+                if (len(preds) != len(draft)+1 or
+                        any(type(t) is not int or not 0 <= t < 2**31 for t in preds)):
+                    raise RuntimeError("invalid batch predictions")
+            except (RuntimeError, MemoryError, TypeError, AttributeError):
+                self.gate.disable()
+                m["batch_errors"] += 1
+                m["probe_reason"] = "batch-error"
+                self.restore_guard(guard, pos, output, m)
+                return self.verify_serial(output, pos, draft, orders, emit, m, clock()-start)
+            self.record_draft(len(output), draft, orders, clock()-start, m)
             for j, guess in enumerate(draft):
                 actual = preds[j]
                 emit(actual)
@@ -190,6 +266,8 @@ class Implementation(Session):
 
     def decode(self, req, token, pos, emit_token):
         m = self.metrics
+        if "safety" not in m:
+            self.gate.begin(m)
         for field in ("prefix_reclaims", "hot_switch", "revisit", "early_switch", "reclaimed_bytes"):
             m.setdefault(field, 0)
         for name in ("verify1", "verify2", "recover0", "recover1", "allocate", "reuse"):
@@ -244,8 +322,12 @@ class Implementation(Session):
                 origin = counts[source]
                 origin["opportunities"] += 1
                 fresh = self.buffer.data is None or len(self.buffer.data) < self.cpu.size()
-                length, gain = self.gain.choose(
-                    source, draft, fresh, self.cpu.eog, probe=origin["opportunities"] == 1)
+                if self.gate.state == "ready":
+                    length, gain = self.gain.choose(
+                        source, draft, fresh, self.cpu.eog, probe=origin["opportunities"] == 1)
+                else:
+                    # No rollback or speedup is possible on the scalar path.
+                    length, gain = len(draft), 0.0
                 m["decision_ns"] += clock() - start
                 m["gain_trials"] += 1
                 m["gain_skips"] += int(not length)
@@ -280,7 +362,8 @@ class Implementation(Session):
         start = clock()
         self.gain.finish(output, pending, m)
         m["expired"], m["evicted"] = self.table.learn(output)
-        m.update(update_ns=clock()-start, generated=len(output), entries=self.table.live,
+        m.update(backend_state=self.gate.state,
+                 update_ns=clock()-start, generated=len(output), entries=self.table.live,
                  live_bytes=self.table.live * ROW.size, retained=self.used,
                  buffer_bytes=self.buffer.charge, prefix_bytes=sum(self.policy.sizes.values()))
         if self.used != m["prefix_bytes"] + self.buffer.charge + self.aux_bytes:
