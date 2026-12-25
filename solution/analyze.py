@@ -8,7 +8,7 @@ import statistics
 from pathlib import Path
 
 
-MODES = ("off", "starter", "fixed2", "v2", "no-position", "no-protect", "no-gain", "on")
+MODES = ("off", "starter", "fixed2", "v3", "old-cache", "old-gain", "no-gain", "on")
 V3_SUMS = ("gain_trials", "gain_skips", "shortened", "shadow_checked", "shadow_hits",
            "protected", "hot_switch", "revisit", "protection_skips", "corroborated",
            "recent_pairs", "extensions", "truncated", "predicted_steps")
@@ -99,7 +99,23 @@ def read_run(root, reference, mode, k, *, size=None):
                 if "opt" in m:
                     expected = "full"
                     if "disabled" in m:
-                        setting = "all" if mode == "v2" else mode[3:] if mode.startswith("no-") else "none"
+                        setting = "gain" if mode == "no-gain" else "none"
+                        if "ablate" in m:
+                            expected_opt = {"v3":"both", "old-cache":"cache",
+                                            "old-gain":"decision"}.get(mode, "none")
+                            check(m["ablate"] == expected_opt and
+                                  m["admission"] == (mode not in ("v3","old-cache")) and
+                                  m["adaptive"] == (mode not in ("v3","old-gain","no-gain")),
+                                  f"incorrect V4 control {label} {key}")
+                            for field in ("accepted","proposed","batches","mismatches","verify_ns",
+                                          "guard_save_ns","recovery_ns"):
+                                check(sum(met[field] for met in m["by_source"].values()) == m[field],
+                                      f"source total {field} {label} {key}")
+                            for met in m["by_source"].values():
+                                check(met["opportunities"] == met["batches"]+met["budget"]+met["skips"],
+                                      f"source opportunities {label} {key}")
+                        else:
+                            check(mode == "v3", f"unexpected V3 control {label} {key}")
                         check(m["disabled"] == setting, f"wrong ablation {label} {key}")
                         check(m["gain_trials"] == m["batches"] + m["budget_skips"] + m["gain_skips"]
                               and m["protection_skips"] <= m["budget_skips"]
@@ -118,7 +134,7 @@ def read_run(root, reference, mode, k, *, size=None):
                             check(not (m["gain_bytes"] or m["gain_skips"] or m["shortened"]),
                                   f"gain active {label}")
                     else:
-                        check(mode == "v2", f"not a V3 runner {label}")
+                        raise ValueError(f"not a V3/V4 runner {label}")
                     check(m["opt"] == expected, f"option {label} {key}")
                     check(m["buffer_allocs"] + m["buffer_hits"] == m["batches"]
                           and m["restores"] + m["terminal_rejects"] == m["mismatches"]
@@ -128,7 +144,7 @@ def read_run(root, reference, mode, k, *, size=None):
                           f"rollback accounting {label} {key}")
                 else:
                     raise ValueError(f"missing metrics {label}")
-                row.update(m)
+                row.update({k:v for k,v in m.items() if k != "by_source"})
         seq.append(row)
     return seq
 
@@ -176,6 +192,10 @@ def aggregate(seq, name):
             row["decision_ms"] = total("decision_ns")/1e6
             row["position_bytes"] = max(col("position_bytes"))
             row["gain_bytes"] = max(col("gain_bytes"))
+        if "ablate" in seq[0]:
+            for field in ("early_switch","grace","reclaimed_bytes"):
+                row[field] = total(field)
+            row["max_guard_shortfall"] = max(col("guard_shortfall"))
     return row
 
 
@@ -225,7 +245,7 @@ def main():
     check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48 and ref["summary"]["task_count"] == 8, "reference")
     size = experiment_size(root, ref, args.size)
     print(f"S={size} B, 2S={2*size} B, 4S={4*size} B")
-    turns, stats, orders = [], [], []
+    turns, stats, orders, sources = [], [], [], []
     standard = {}
     for k in (2, 4):
         controls = {}
@@ -234,6 +254,11 @@ def main():
             if k == 2 and mode in ("on", "off"):
                 standard[mode] = seq
             turns.extend(seq)
+            if "ablate" in seq[0]:
+                for item in load(root / f"{mode}-{k}S-phases.json"):
+                    for source, metrics in item["metrics"]["by_source"].items():
+                        sources.append(dict(capacity=f"{k}S",mode=mode,id=item["id"],
+                                            source=source, **metrics))
             for group, rows in groups(seq):
                 row = aggregate(rows, group)
                 if mode == "off":
@@ -253,6 +278,7 @@ def main():
                         orders.append(dict(budget=f"{k}S", mode=mode, group=group, order=j,
                                            proposed=n, accepted=a, acceptance=ratio(a, n)))
     pairs = paired_rows(root, ref, size, standard)
+    export(root / "sources.csv", sources)
     export(root / "turns.csv", turns)
     export(root / "groups.csv", stats)
     export(root / "orders.csv", orders)

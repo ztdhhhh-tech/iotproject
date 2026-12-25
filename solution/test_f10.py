@@ -55,7 +55,7 @@ class ToyCPU:
 
 
 def session(answer=(), budget=2**20, opt="full", **kw):
-    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none"):
+    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none", F10_ABLATE="none"):
         return Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
 
 

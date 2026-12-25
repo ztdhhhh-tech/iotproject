@@ -9,6 +9,8 @@ SLOTS = 63                 # 1..63, the first output has already been confirmed
 
 
 class History(Transitions):
+    slots = SLOTS
+
     def __init__(self, session, enabled):
         super().__init__(session)
         self.positions = None

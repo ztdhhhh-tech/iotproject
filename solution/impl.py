@@ -1,4 +1,4 @@
-"""F10 V3: position-aware drafting, bounded rollback and online benefit estimates."""
+"""F10 V4: joint prefix and rollback admission, evidence-aware verification."""
 import os
 from time import perf_counter_ns as clock
 
@@ -7,7 +7,7 @@ from runtime import Session
 from solution.rollback import RollbackBuffer
 from solution.transitions import HEADER, MAX_ORDER, ROW
 from solution.history import History
-from solution.gain import Benefit
+from solution.gain import AdaptiveBenefit, Benefit
 
 
 class Policy(Baseline):
@@ -25,10 +25,17 @@ class Implementation(Session):
         if self.disabled not in ("none", "position", "protect", "gain", "all"):
             raise ValueError("unknown F10_DISABLE")
         active = self.opt == "full" and self.disabled != "all"
+        self.ablate = os.getenv("F10_ABLATE", "none")
+        if self.ablate not in ("none", "cache", "decision", "both"):
+            raise ValueError("unknown F10_ABLATE")
         self.protect = active and self.disabled != "protect"
+        self.admission = self.protect and self.ablate not in ("cache", "both")
+        self.adaptive = active and self.disabled != "gain" and self.ablate not in ("decision", "both")
         self.hot_hits = self.window = 0
+        self.grace = self.cooldown = 0
         self.table = History(self, active and self.disabled != "position")
-        self.gain = Benefit(self, active and self.disabled != "gain")
+        estimator = AdaptiveBenefit if self.adaptive else Benefit
+        self.gain = estimator(self, active and self.disabled != "gain")
         self.aux_bytes = self.table.bytes + self.gain.bytes
         self.buffer = RollbackBuffer()
 
@@ -41,18 +48,28 @@ class Implementation(Session):
                 self.hot_hits = 0
                 self.window = 2
                 self.metrics["revisit"] = 1
+                self.grace = self.cooldown = 0
         super().restore_cache(req, matched)
 
     def save_cache(self, req, key):
         if key not in self.blocks:
             size = self.cpu.size()
             room = self.budget - self.aux_bytes - size
-            if self.protect and self.blocks and self.hot_hits >= 2:
+            if self.protect and self.blocks:
                 recent = next(reversed(self.policy.sizes))
                 keep = self.policy.sizes[recent]
                 if keep <= room:
-                    self.window = 2
-                    self.metrics["hot_switch"] = 1
+                    if self.hot_hits >= 2:
+                        self.window = 2
+                        self.metrics["hot_switch"] = 1
+                    elif self.admission and not (self.window or self.cooldown):
+                        # An early independent branch can return before the
+                        # second hit. Do not penalize simple append-only growth.
+                        span = (min(len(recent), len(key)) + 1) // 2
+                        different = recent[:span] != key[:span]
+                        if different and getattr(req, "turn", 1) > 1:
+                            self.grace = self.window = 2
+                            self.metrics["early_switch"] = 1
             self.hot_hits = 0
             # On pressure, protect the two most recent coexisting snapshots,
             # including the incoming prefix. Ordinary LRU still chooses victims.
@@ -61,6 +78,7 @@ class Implementation(Session):
                 if keep <= room:
                     room -= keep
             if self.buffer.charge and self.buffer.charge > room:
+                self.metrics["reclaimed_bytes"] = self.buffer.charge
                 self.buffer.release(self)
                 self.metrics["prefix_reclaims"] = 1
         super().save_cache(req, key)
@@ -111,7 +129,9 @@ class Implementation(Session):
         start = clock()
         n = self.cpu.size()
         fresh = self.opt == "legacy"
-        if m["protected"] and n+HEADER > self.budget-self.used+self.buffer.charge:
+        free = self.budget-self.used+self.buffer.charge
+        if m["protected"] and n + HEADER > free:
+            m["guard_shortfall"] = max(m["guard_shortfall"], n+HEADER-free)
             m["protection_skips"] += 1
             m["skip_ns"] += clock() - start
             return False
@@ -170,7 +190,7 @@ class Implementation(Session):
 
     def decode(self, req, token, pos, emit_token):
         m = self.metrics
-        for field in ("prefix_reclaims", "hot_switch", "revisit"):
+        for field in ("prefix_reclaims", "hot_switch", "revisit", "early_switch", "reclaimed_bytes"):
             m.setdefault(field, 0)
         for name in ("verify1", "verify2", "recover0", "recover1", "allocate", "reuse"):
             m[name+"_calls"] = m[name+"_ns"] = 0
@@ -179,7 +199,21 @@ class Implementation(Session):
                  recent_pairs=0, truncated=0, extensions=0, corroborated=0,
                  gain_trials=0, gain_skips=0, shortened=0, predicted_steps=0.0,
                  shadow_checked=0, shadow_hits=0, decision_ns=0, estimated_step_ns=0)
+        m.update(ablate=self.ablate, admission=self.admission, adaptive=self.adaptive,
+                 grace=int(self.grace>0), guard_shortfall=0, allocation_horizon=0.0)
         self.window = max(0, self.window-1)
+        self.cooldown = max(0, self.cooldown-1)
+        if self.grace:
+            self.grace -= 1
+            if not self.grace:
+                # If no return was observed, avoid renewing a speculative
+                # reservation immediately on a stream of unrelated prefixes.
+                self.cooldown = 2
+        counts = {src: dict(opportunities=0, skips=0, budget=0, shortened=0,
+                            batches=0, proposed=0, accepted=0, mismatches=0,
+                            verify_ns=0, recovery_ns=0, guard_save_ns=0)
+                  for src in AdaptiveBenefit.sources}
+        m["by_source"] = counts
         pending = []
         m.update(fixed=self.fixed, opt=self.opt, history=self.table.round,
                  table_bytes=self.table.bytes, entries_before=self.table.live,
@@ -205,12 +239,21 @@ class Implementation(Session):
             at = len(output)
             if draft:
                 start = clock()
+                if self.adaptive and self.gain.bytes:
+                    source = self.gain.classify(self.table, output, draft, orders, source)
+                origin = counts[source]
+                origin["opportunities"] += 1
                 fresh = self.buffer.data is None or len(self.buffer.data) < self.cpu.size()
-                length, gain = self.gain.choose(source, draft, fresh, self.cpu.eog)
+                length, gain = self.gain.choose(
+                    source, draft, fresh, self.cpu.eog, probe=origin["opportunities"] == 1)
                 m["decision_ns"] += clock() - start
                 m["gain_trials"] += 1
                 m["gain_skips"] += int(not length)
                 m["shortened"] += int(0 < length < len(draft))
+                origin["shortened"] += int(0 < length < len(draft))
+                origin["skips"] += int(not length)
+                before = {f:m[f] for f in ("batches", "proposed", "accepted", "mismatches",
+                                           "verify_ns", "recovery_ns", "guard_save_ns")}
                 sent = length and self.verify_draft(
                     output, pos+len(output)-1, draft[:length], orders[:length],
                     req.limit, emit_token, m)
@@ -218,10 +261,13 @@ class Implementation(Session):
                     # The number of confirmed tokens can change during verification.
                     pending.append((at, draft, source, length if sent else 0))
                 if sent:
+                    for field, value in before.items():
+                        origin[field] += m[field] - value
                     m["predicted_steps"] += gain
                     continue
                 if length:
                     m["budget_skips"] += 1
+                    origin["budget"] += 1
             else:
                 m[reason or "misses"] += 1
             start = clock()

@@ -1,4 +1,4 @@
-"""V3 tests use no model or recorded reference. Run python3 -B solution/test_v3.py."""
+"""V3 compatibility tests (both V4 changes disabled). Run python3 -B solution/test_v3.py."""
 import os
 import sys
 import unittest
@@ -56,13 +56,13 @@ class MemoryCPU:
         return tuple(self.feed([x], pos+j) for j, x in enumerate(ids))
 
 
-def make(disabled="none", budget=2**21):
-    with patch.dict(os.environ, F10_MODE="variable", F10_OPT="full", F10_DISABLE=disabled):
+def make(disabled="none", budget=2**21, ablate="both"):
+    with patch.dict(os.environ, F10_MODE="variable", F10_OPT="full", F10_DISABLE=disabled, F10_ABLATE=ablate):
         return Implementation(MemoryCPU(), Policy(budget, 2))
 
 
-def simulate(letters, disabled, budget=200000):
-    s = make(disabled, budget)
+def simulate(letters, disabled, budget=200000, ablate="both"):
+    s = make(disabled, budget, ablate)
     ref = Session(MemoryCPU(), Policy(0, 2))
     hits, records = [], []
     for i, key in enumerate(letters):
