@@ -1,11 +1,15 @@
 """Regression tests for the capacity and supplementary-run checks. No model needed."""
+import contextlib
+import hashlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from analyze import check_rollback, check_safety, experiment_size, paired_rows, read_run, skip_v4
+from analyze import V6_COUNTS, check_rollback, check_safety, experiment_size, paired_rows, read_run, skip_v5
+from check_portability import audit
 
 
 class AnalysisTests(unittest.TestCase):
@@ -61,41 +65,127 @@ class AnalysisTests(unittest.TestCase):
             read_run(reverse, self.ref, "on", 2,
                      size=experiment_size(self.root, self.ref))
 
-    def test_v4_skip_is_explicit(self):
-        marker = self.root / "skip-v4.txt"
-        self.assertEqual(skip_v4(self.root), "")
+    def test_v5_skip_is_explicit(self):
+        marker = self.root / "skip-v5.txt"
+        self.assertEqual(skip_v5(self.root), "")
         marker.touch()
         with self.assertRaisesRegex(ValueError, "reason"):
-            skip_v4(self.root)
+            skip_v5(self.root)
         marker.write_text("unsafe backend\n", encoding="utf-8")
-        self.assertEqual(skip_v4(self.root), "unsafe backend")
-        (self.root / "v4-4S.json").touch()
+        self.assertEqual(skip_v5(self.root), "unsafe backend")
+        (self.root / "v5-4S.json").touch()
         with self.assertRaisesRegex(ValueError, "conflicts"):
-            skip_v4(self.root)
+            skip_v5(self.root)
 
-    def test_failed_probe_disallows_unverified_batch(self):
+    @staticmethod
+    def sample():
         m = dict(safety="auto", backend_state="serial", probe_calls=1, probe_failures=1,
                  probe_widths=1, probe_reason="state", probe_ns=12, probe_peak=120,
                  safety_bytes=60, scalar_batches=2, scalar_rejections=1, batches=2,
-                 recovery_steps=0, batch_errors=0)
+                 recovery_steps=0, batch_errors=0, branch_mode="full", plain=0,
+                 scalar_feed_ns=100, tail_ns=0)
+        m.update(dict.fromkeys(V6_COUNTS, 0))
+        return m
+
+    def test_failed_probe_disallows_unverified_batch(self):
+        m = self.sample()
         check_safety(m, "on", "test")
-        check_safety({}, "v4", "test")
         with self.assertRaisesRegex(ValueError, "unverified batch"):
-            check_safety(dict(m, scalar_batches=1), "on", "test")
-        with self.assertRaisesRegex(ValueError, "original V4"):
-            check_safety(m, "v4", "test")
-        with self.assertRaisesRegex(ValueError, "V5 control"):
-            check_safety(m, "recheck", "test")
+            check_safety(dict(m, scalar_batches=1, terminal_batches=1), "on", "test")
+        with self.assertRaisesRegex(ValueError, "original V5"):
+            check_safety(m, "v5", "test")
+        with self.assertRaisesRegex(ValueError, "safety mode"):
+            check_safety(m, "audit", "test")
         with self.assertRaisesRegex(ValueError, "forced serial"):
             check_safety(dict(m, safety="serial"), "serial", "test")
         with self.assertRaisesRegex(ValueError, "probe accounting"):
             check_safety(dict(m, probe_widths=3), "on", "test")
-        ready = dict(m, probe_failures=0, backend_state="ready", scalar_batches=0,
-                     scalar_rejections=0, probe_reason="passed")
-        with self.assertRaisesRegex(ValueError, "missing qualification"):
-            check_safety(ready, "on", "test")
         with self.assertRaisesRegex(ValueError, "serial fallback reopened"):
-            check_safety(dict(ready, probe_widths=2), "on", "test", previous="serial")
+            check_safety(m, "on", "test", previous="serial")
+
+    def test_v5_requires_both_widths_and_legacy_metrics(self):
+        drop = V6_COUNTS + ("branch_mode", "plain")
+        v5 = {k: v for k, v in self.sample().items() if k not in drop}
+        ready = dict(v5, probe_failures=0, backend_state="ready", probe_reason="passed")
+        check_safety(v5, "v5", "test")
+        with self.assertRaisesRegex(ValueError, "missing V5 qualification"):
+            check_safety(ready, "v5", "test")
+        check_safety(dict(ready, probe_widths=2), "v5", "test")
+        with self.assertRaisesRegex(ValueError, "incorrect V6 control"):
+            check_safety(v5, "on", "test")
+
+    def test_v6_terminal_and_audit_accounting(self):
+        ready = dict(self.sample(), probe_failures=0, backend_state="ready",
+                     probe_reason="passed", probe_calls=2, probe_widths=2,
+                     probe_passes=2, scalar_rejections=0)
+        check_safety(ready, "on", "test")
+        check_safety(dict(ready, safety="audit"), "audit", "test")
+        check_safety(dict(ready, branch_mode="half"), "half", "test")
+        for name in ("plain2", "plainvar"):
+            check_safety(dict(ready, plain=1), name, "test")
+            with self.assertRaisesRegex(ValueError, "incorrect V6 control"):
+                check_safety(ready, name, "test")
+        completed = dict(ready, terminal_batches=1, batches=3)
+        check_safety(completed, "on", "test")
+        with self.assertRaisesRegex(ValueError, "terminal accounting"):
+            check_safety(dict(ready, terminal_batches=2, batches=4), "on", "test")
+        with self.assertRaisesRegex(ValueError, "unexpected terminal batch"):
+            check_safety(dict(completed, safety="audit"), "audit", "test")
+        with self.assertRaisesRegex(ValueError, "missing decode qualification"):
+            check_safety(dict(completed, probe_passes=0), "on", "test")
+
+    def test_portability_coverage_enforcement(self):
+        raw = b"scope fixture"
+        (self.root / "input.jsonl").write_bytes(raw)
+        ref = {"sha256": hashlib.sha256(raw).hexdigest(), "summary": {"n": 3, "budget": 0}}
+        (self.root / "reference.json").write_text(json.dumps(ref), encoding="utf-8")
+        none = dict(self.sample(), id=0, tokens=12, budget="2S", proposed=0, accepted=0,
+                    rejected=0, peak=150, reused=0, backend_state="pending", batches=0,
+                    scalar_batches=0, scalar_rejections=0, probe_calls=0, probe_widths=0,
+                    probe_failures=0, probe_reason="")
+        hit = dict(none, id=1, proposed=2, accepted=2, batches=1, scalar_batches=1,
+                   probe_calls=1, probe_widths=1, probe_failures=1, probe_reason="state",
+                   backend_state="serial")
+        def run(folder, ref, mode, k, *, size):
+            return [none, hit] if k == 2 else [none]
+        warnings = io.StringIO()
+        with patch("check_portability.trace", return_value=raw), \
+                patch("check_portability.read_run", side_effect=run), \
+                contextlib.redirect_stderr(warnings), contextlib.redirect_stdout(io.StringIO()):
+            audit(self.root, 100)
+            self.assertIn("INCONCLUSIVE: 4S", warnings.getvalue())
+            for kw in (dict(require_drafts=True), dict(require_probe=True),
+                       dict(expect_state="serial")):
+                with self.subTest(options=kw), self.assertRaisesRegex(ValueError, "4S"):
+                    audit(self.root, 100, **kw)
+            with patch("check_portability.read_run", return_value=[none, hit]):
+                audit(self.root, 100, require_drafts=True, require_probe=True, expect_state="serial")
+                with self.assertRaisesRegex(ValueError, "expected ready"):
+                    audit(self.root, 100, expect_state="ready")
+
+    def test_v6_rollback_disallows_continuation(self):
+        m = dict(terminal_batches=1, scalar_rejections=1, mismatches=1, recovery_outputs=0,
+                 scalar_feed_calls=4, serial_steps=2, generated=10, tail_calls=1, tail_retries=0,
+                 witness_missing=0, witness_checked=1, witness_rejected=0, witness_matched=1,
+                 recovery_steps=0, replay_tokens=0, restores=0, terminal_rejects=0,
+                 guard_restore_ns=10, recovery_feed_ns=8, recovery_ns=18,
+                 buffer_bytes=64, prefix_bytes=40, table_bytes=30, gain_bytes=10,
+                 safety_bytes=20, retained=164)
+        check_rollback(m, "test")
+        for field in ("restores", "recovery_steps", "terminal_rejects", "recovery_outputs",
+                      "replay_tokens", "guard_restore_ns", "mismatches", "safety_bytes"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "rollback"):
+                check_rollback(dict(m, **{field: m[field] + 1}), "test")
+
+        for field in ("serial_steps", "scalar_feed_calls", "generated"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "decode steps"):
+                check_rollback(dict(m, **{field: m[field] + 1}), "test")
+        for field in ("tail_calls", "tail_retries", "witness_checked", "witness_matched", "witness_rejected"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "witness accounting"):
+                check_rollback(dict(m, **{field: m[field] + 1}), "test")
+        retry = dict(m, terminal_batches=0, scalar_feed_calls=7, tail_retries=1,
+                     witness_rejected=1, witness_matched=0)
+        check_rollback(retry, "test")
 
     def test_scalar_retry_includes_guard_and_safety_bytes(self):
         m = dict(buffer_allocs=1, buffer_hits=1, scalar_batches=2, batches=3,
@@ -115,7 +205,10 @@ class AnalysisTests(unittest.TestCase):
         def run(t):
             return dict(total_s=t, decode_ms=1, peak_bytes=10, safety="auto",
                         backend_state="ready", probe_failures=0, batch_errors=0,
-                        scalar_batches=0, batch_verifications=1)
+                        scalar_batches=0, batch_verifications=1, probe_ms=.1, probe_calls=1,
+                        probe_passes=1, probe_skips=0, terminal_batches=1,
+                        late_switch=0, fork_switch=0, tail_retries=0,
+                        witness_missing=0, witness_checked=1, witness_rejected=0, witness_matched=1)
 
         def read(folder, ref, mode, k, *, size):
             self.assertIs(ref, self.ref)

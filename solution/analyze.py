@@ -8,7 +8,13 @@ import statistics
 from pathlib import Path
 
 
-MODES = ("off", "starter", "fixed2", "v4", "serial", "recheck", "no-gain", "on")
+MODES = ("off", "starter", "fixed2", "v5", "serial", "audit", "half", "no-gain", "on",
+         "plain2", "plainvar")
+V6_COUNTS = ("terminal_batches", "probe_passes", "probe_skips",
+             "prefix_restore_errors", "prefix_save_errors", "guard_save_errors",
+             "guard_restore_errors", "late_switch", "fork_switch", "tail_retries",
+             "scalar_feed_calls", "tail_calls", "witness_missing", "witness_checked",
+             "witness_rejected", "witness_matched")
 SAFETY_COUNTS = ("probe_calls", "probe_widths", "probe_failures", "batch_errors",
                  "scalar_batches", "scalar_rejections", "recovery_steps")
 V3_SUMS = ("gain_trials", "gain_skips", "shortened", "shadow_checked", "shadow_hits",
@@ -36,58 +42,85 @@ def ratio(a, b):
     return a / b if b else None
 
 
-def skip_v4(root):
-    """Dropping the unsafe comparison must be visible in both the input and the report."""
-    marker = root / "skip-v4.txt"
+def skip_v5(root):
+    """Omitting the original V5 comparison must be visible in both the input and the report."""
+    marker = root / "skip-v5.txt"
     if not marker.exists():
         return ""
     reason = marker.read_text(encoding="utf-8").strip()
-    check(reason, "skip-v4.txt must give a reason")
-    check(not any(root.glob("v4-*.json")), "skip-v4.txt conflicts with V4 records")
+    check(reason, "skip-v5.txt must give a reason")
+    check(not any(root.glob("v5-*.json")), "skip-v5.txt conflicts with V5 records")
     return reason
 
 
 def check_safety(m, mode, label, previous=None):
-    """A historical V4 control cannot be substituted for a V5 safety mode."""
-    if mode == "v4":
-        check("safety" not in m, f"expected original V4 {label}")
-        return
-    safety = mode if mode in ("serial", "recheck") else "auto"
+    """V5 probes the suffix before decode. V6 probes a real draft during decode."""
+    v5 = mode == "v5"
+    safety = mode if mode in ("serial", "audit") else "auto"
     check(m.get("safety") == safety and m.get("backend_state") in ("pending", "ready", "serial")
-          and isinstance(m.get("probe_reason"), str), f"incorrect V5 control {label}")
+          and isinstance(m.get("probe_reason"), str), f"incorrect safety mode {label}")
     for field in SAFETY_COUNTS + ("probe_ns", "probe_peak", "safety_bytes"):
         check(type(m.get(field)) is int and m[field] >= 0, f"invalid {field} {label}")
-    check(m["probe_failures"] <= m["probe_calls"] <= 1
-          and m["probe_widths"] <= 2 * m["probe_calls"], f"probe accounting {label}")
     check(m["batch_errors"] <= m["scalar_batches"] <= m["batches"]
           and m["scalar_rejections"] <= m["scalar_batches"], f"scalar accounting {label}")
-    if safety == "serial":
-        check(m["backend_state"] == "serial" and m["scalar_batches"] == m["batches"] and not m["probe_calls"]
-              and not m["batch_errors"], f"forced serial execution {label}")
     if m["probe_failures"] or m["batch_errors"]:
         check(m["backend_state"] == "serial", f"failed backend still enabled {label}")
     if previous == "serial":
         check(m["backend_state"] == "serial" and not m["probe_calls"]
               and not m["batch_errors"], f"serial fallback reopened {label}")
-    if m["backend_state"] == "ready" and (safety == "recheck" or previous != "ready"):
-        check(m["probe_widths"] == 2, f"missing qualification {label}")
     if m["backend_state"] == "pending" or m["probe_failures"] or previous == "serial":
         check(m["scalar_batches"] == m["batches"], f"unverified batch {label}")
+    if v5:
+        check("branch_mode" not in m and "terminal_batches" not in m, f"expected original V5 {label}")
+        check(m["probe_failures"] <= m["probe_calls"] <= 1 and
+              m["probe_widths"] <= 2 * m["probe_calls"], f"V5 probe accounting {label}")
+        if m["backend_state"] == "ready" and previous != "ready":
+            check(m["probe_widths"] == 2, f"missing V5 qualification {label}")
+        return
+
+    check(m.get("branch_mode") == ("half" if mode == "half" else "full")
+          and m.get("plain") == int(mode in ("plain2", "plainvar")), f"incorrect V6 control {label}")
+    for field in V6_COUNTS + ("scalar_feed_ns", "tail_ns"):
+        check(type(m.get(field)) is int and m[field] >= 0, f"invalid {field} {label}")
+    check(m["probe_passes"] + m["probe_failures"] <= m["probe_calls"] <= m["scalar_batches"]
+          and m["probe_calls"] == m["probe_widths"], f"V6 probe accounting {label}")
+    check(m["terminal_batches"] <= 1
+          and m["scalar_batches"] + m["terminal_batches"] == m["batches"],
+          f"terminal accounting {label}")
+    if safety == "serial":
+        check(m["backend_state"] == "serial" and not m["probe_calls"]
+              and not m["batch_errors"], f"forced serial execution {label}")
+    if safety in ("serial", "audit"):
+        check(not m["terminal_batches"], f"unexpected terminal batch {label}")
+    if m["backend_state"] == "ready" and previous != "ready":
+        check(m["probe_passes"] > 0, f"missing decode qualification {label}")
+    if m["terminal_batches"]:
+        check(m["backend_state"] == "ready", f"terminal batch without qualification {label}")
 
 
 def check_rollback(m, label):
-    # When a backend call fails, its guard was already acquired before scalar retry.
-    if "recovery_steps" in m:
-        check(m["recovery_steps"] == m["replay_tokens"] + m["recovery_outputs"],
-              f"recovery steps {label}")
-    check(m["buffer_allocs"] + m["buffer_hits"] + m.get("scalar_batches", 0)
-          == m["batches"] + m.get("batch_errors", 0)
-          and m["restores"] + m["terminal_rejects"] + m.get("scalar_rejections", 0)
-          == m["mismatches"]
-          and m["recovery_outputs"] == m["restores"]
-          and m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
+    check(m["guard_restore_ns"] + m["recovery_feed_ns"] == m["recovery_ns"]
           and m["buffer_bytes"] + m["prefix_bytes"] + m["table_bytes"] + m["gain_bytes"]
-          + m.get("safety_bytes", 0) == m["retained"], f"rollback accounting {label}")
+          + m["safety_bytes"] == m["retained"], f"rollback accounting {label}")
+    if "terminal_batches" in m:
+        # V6 commits a completed terminal batch or advances the serial path.
+        # Probes and discarded batches can also reserve a guard.
+        check(not any(m[key] for key in ("recovery_steps", "replay_tokens", "restores",
+                                         "recovery_outputs", "terminal_rejects"))
+              and m["scalar_rejections"] == m["mismatches"], f"V6 rollback accounting {label}")
+        check(1 + m["serial_steps"] + m["scalar_feed_calls"] + 3*m["terminal_batches"]
+              == m["generated"], f"V6 decode steps {label}")
+        check(m["tail_calls"] == m["tail_retries"] + m["terminal_batches"]
+              and m["witness_checked"] == m["tail_calls"]
+              and m["witness_matched"] == m["terminal_batches"]
+              and m["witness_rejected"] == m["tail_retries"], f"V6 witness accounting {label}")
+        return
+    check(m["recovery_steps"] == m["replay_tokens"] + m["recovery_outputs"],
+          f"V5 recovery steps {label}")
+    check(m["buffer_allocs"] + m["buffer_hits"] + m["scalar_batches"]
+          == m["batches"] + m["batch_errors"]
+          and m["restores"] + m["terminal_rejects"] + m["scalar_rejections"] == m["mismatches"]
+          and m["recovery_outputs"] == m["restores"], f"V5 rollback accounting {label}")
 
 
 def experiment_size(root, reference, expected=None):
@@ -140,7 +173,7 @@ def read_run(root, reference, mode, k, *, size=None):
             m = phase["metrics"]
             if mode != "off":
                 check(m["history"] == idx and m["generated"] == row["tokens"]
-                      and m["fixed"] == (2 if mode == "fixed2" else 0), f"mode {label}")
+                      and m["fixed"] == (2 if mode in ("fixed2", "plain2") else 0), f"mode {label}")
                 check(m["accepted"] + m["rejected"] == m["proposed"]
                       and m["rejected"] == m["discarded"] + m["mismatches"]
                       and 1 + m["accepted"] + m["bonuses"] + m["mismatches"]
@@ -150,7 +183,7 @@ def read_run(root, reference, mode, k, *, size=None):
                 for field in ("proposed", "accepted"):
                     check(sum(m[f"{field}_{j}"] for j in range(1, 5)) == m[field],
                           f"order counts {label} {key}")
-                    if mode == "fixed2":
+                    if mode in ("fixed2", "plain2"):
                         check(m[f"{field}_2"] == m[field], f"fixed order {label} {key}")
                 where = f"{label} id={key}"
                 check(m.get("opt") == "full" and m.get("ablate") == "none"
@@ -159,6 +192,9 @@ def read_run(root, reference, mode, k, *, size=None):
                       f"incorrect control {where}")
                 check_safety(m, mode, where, seq[-1].get("backend_state") if seq else None)
                 check_rollback(m, where)
+                check(m["probe_peak"] <= row["peak"], f"probe storage {where}")
+                if m.get("prefix_restore_errors"):
+                    check(not row["reused"], f"failed prefix counted as reuse {where}")
                 for field in ("accepted", "proposed", "batches", "mismatches", "verify_ns",
                               "guard_save_ns", "recovery_ns"):
                     check(sum(met[field] for met in m["by_source"].values()) == m[field],
@@ -238,6 +274,13 @@ def aggregate(seq, name):
                        safety_bytes=max(col("safety_bytes")),
                        batch_verifications=total("batches")-total("scalar_batches"),
                        serial_turns=col("backend_state").count("serial"))
+            if "terminal_batches" in seq[0]:
+                row.update(branch_mode=seq[0]["branch_mode"], plain=seq[0]["plain"],
+                           pending_turns=col("backend_state").count("pending"),
+                           scalar_feed_ms=total("scalar_feed_ns")/1e6,
+                           terminal_verify_ms=total("tail_ns")/1e6)
+                for field in V6_COUNTS:
+                    row[field] = total(field)
     return row
 
 
@@ -279,7 +322,10 @@ def paired_rows(root, reference, size, standard, k=2):
             row[f"{mode}_peak_bytes"] = stats["peak_bytes"]
             if mode == "on":
                 for field in ("safety", "backend_state", "probe_failures", "batch_errors",
-                              "scalar_batches", "batch_verifications"):
+                              "scalar_batches", "batch_verifications", "probe_ms",
+                              "probe_calls", "probe_passes", "probe_skips", "terminal_batches",
+                              "late_switch", "fork_switch", "tail_retries", "witness_missing",
+                              "witness_checked", "witness_rejected", "witness_matched"):
                     row[field] = stats[field]
         row["off_over_on"] = row["off_s"] / row["on_s"]
         pairs.append(row)
@@ -301,15 +347,15 @@ def main():
     check(ref["summary"]["budget"] == 0 and ref["summary"]["n"] == 48 and ref["summary"]["task_count"] == 8, "reference")
     size = experiment_size(root, ref, args.size)
     print(f"S={size} B, 2S={2*size} B, 4S={4*size} B")
-    omitted = skip_v4(root)
+    omitted = skip_v5(root)
     if omitted:
-        print(f"WARNING: V4 comparison skipped (skip-v4.txt): {omitted}")
+        print(f"WARNING: V5 comparison skipped (skip-v5.txt): {omitted}")
     turns, stats, orders, sources = [], [], [], []
     paired = {}
     for k in (2, 4):
         controls, standard = {}, {}
         for mode in MODES:
-            if mode == "v4" and omitted:
+            if mode == "v5" and omitted:
                 continue
             seq = read_run(root, ref, mode, k, size=size)
             if mode in ("on", "off"):
@@ -322,7 +368,7 @@ def main():
                                             source=source, **metrics))
             for group, rows in groups(seq):
                 row = aggregate(rows, group)
-                row["v4_omission"] = omitted
+                row["v5_omission"] = omitted
                 if mode == "off":
                     controls[group] = row
                 base = controls[group]
@@ -332,7 +378,8 @@ def main():
                 stats.append(row)
                 if group == "all":
                     print(k, mode, "verified", "total_s", round(row["total_s"], 3),
-                          "accepted/proposed", row.get("accepted"), row.get("proposed"))
+                          "accepted/proposed", row.get("accepted"), row.get("proposed"),
+                          "probes", row.get("probe_calls"), "terminal", row.get("terminal_batches"))
                 if "proposed" in row:
                     for j in range(1, 5):
                         n = sum(r[f"proposed_{j}"] for r in rows)
@@ -343,6 +390,8 @@ def main():
     export(root / "sources.csv", sources)
     export(root / "turns.csv", turns)
     export(root / "groups.csv", stats)
+    export(root / "cold-start.csv", [r for r in stats if r["group"] in
+           ("first_request", "later_requests", "first_ticket", "later_tickets", "F10")])
     export(root / "orders.csv", orders)
     if (root / "extra").is_dir():
         if __package__:

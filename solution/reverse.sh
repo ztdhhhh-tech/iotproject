@@ -17,7 +17,7 @@ PY
 )
 # A previous run (even a partial one) must not be overwritten.
 mkdir "$out/reverse" "$out/pair-3"
-export F10_OPT=full F10_DISABLE=none F10_ABLATE=none F10_MODE=variable F10_SAFETY=auto
+export F10_OPT=full F10_DISABLE=none F10_ABLATE=none F10_MODE=variable F10_SAFETY=auto F10_BRANCH=full F10_PLAIN=0
 for pair in reverse pair-3; do
     modes="on off"
     if [ "$pair" = pair-3 ]; then modes="off on"; fi

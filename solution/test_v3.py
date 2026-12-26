@@ -117,7 +117,13 @@ class V3Tests(unittest.TestCase):
             hits, records = simulate(pattern, "none")
             self.assertEqual(sum(hits), 300)
             self.assertTrue(any(r["protected"] for r in records))
-        self.assertEqual(sum(simulate("AAABAA", "protect")[0]), 225)
+        # Even without the V3 protection window, V6 refuses to evict a
+        # prefix to allocate a speculative operation's second snapshot.
+        hits, rows = simulate("AAABAA", "protect")
+        self.assertEqual(sum(hits), 300)
+        self.assertFalse(any(r["protected"] for r in rows))
+        self.assertTrue(any(r["probe_skips"] for r in rows))
+        self.assertFalse(any(r["guard_evictions"] for r in rows))
 
     def test_no_false_protection_or_overcommit(self):
         hits, records = simulate("AABBCC", "none")

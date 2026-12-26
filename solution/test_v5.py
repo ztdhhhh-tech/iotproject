@@ -1,4 +1,4 @@
-"""Run from the repo root with python3 -B solution/test_v5.py. No model required."""
+"""V5 fault fixtures and regressions adapted to the V6 decode-time checks."""
 import os
 import unittest
 from unittest.mock import patch
@@ -76,44 +76,59 @@ class FaultCPU(MemoryCPU):
         return predictions
 
 
-class SafetyTests(unittest.TestCase):
-    def run_turns(self, cpu, mode="auto", budget=2**20, suffixes=(SUFFIX,) * 3,
-                  change=None, before=None):
-        settings = dict(F10_MODE="variable", F10_OPT="full", F10_DISABLE="none",
-                        F10_ABLATE="none", F10_SAFETY=mode)
+class Scenario:
+    def run_turns(self, cpu, mode="auto", budget=2**20, suffixes=(SUFFIX,)*3, limit=12,
+                  change=None, before=None, disable="none", reference_cpu=None):
+        settings = dict(F10_MODE="variable", F10_OPT="full", F10_DISABLE=disable,
+                        F10_ABLATE="none", F10_SAFETY=mode, F10_BRANCH="full", F10_PLAIN="0")
         with patch.dict(os.environ, **settings):
             session = Implementation(cpu, Policy(budget, 2))
-            reference = Session(FaultCPU(), Baseline(0, 2))
+            reference = Session(reference_cpu or FaultCPU(), Baseline(0, 2))
             records = []
             for i, suffix in enumerate(suffixes):
                 if before is not None:
                     before(i, cpu)
                 cpu.end = reference.cpu.end = len(PREFIX) + len(suffix)
                 cpu.change = reference.cpu.change = change if i == 1 else None
-                req = Request(i, 1, i + 1, 12, PREFIX, suffix)
+                req = Request(i, 1, i + 1, limit, PREFIX, suffix)
                 actual, expected = [], []
                 reference.infer(req, expected.append)
+                calls = len(cpu.batches)
                 hit = session.infer(req, actual.append)
                 self.assertEqual(actual, expected, (mode, i, cpu.fault, cpu.width))
                 self.assertFalse(cpu.state)
-                self.assertEqual(hit, len(PREFIX) if i and session.blocks else 0)
+                self.assertFalse(cpu.probes, "no V6 probe is allowed during prefill")
+                self.assertIn(hit, (0, len(PREFIX)))
                 m = session.metrics
                 self.assertEqual(m["safety"], mode)
                 self.assertEqual(m["retained"], session.used)
                 self.assertEqual(session.used, sum(m[field] for field in (
                     "prefix_bytes", "table_bytes", "gain_bytes", "buffer_bytes", "safety_bytes")))
+                self.assertEqual(m["prefix_bytes"], sum(map(len, session.blocks.values())))
+                self.assertEqual(set(session.blocks), set(session.policy.sizes))
                 self.assertLessEqual(session.used, session.peak)
                 self.assertLessEqual(session.peak, budget)
                 self.assertEqual(m["proposed"], m["accepted"] + m["rejected"])
-                self.assertEqual(m["mismatches"], m["restores"] + m["terminal_rejects"]
-                                 + m["scalar_rejections"])
-                records.append(m)
-            # Includes the feeding of accepted tokens and any correction on rejection.
+                self.assertEqual(m["mismatches"] + m["discarded"], m["rejected"])
+                self.assertEqual(m["mismatches"], m["scalar_rejections"])
+                self.assertEqual(m["batches"], m["terminal_batches"] + m["scalar_batches"])
+                self.assertEqual(m["witness_checked"], m["witness_matched"] + m["witness_rejected"])
+                self.assertEqual(m["witness_matched"], m["terminal_batches"])
+                self.assertEqual(m["witness_rejected"], m["tail_retries"])
+                self.assertEqual(m["generated"], len(actual))
+                self.assertEqual(1 + m["accepted"] + m["mismatches"] +
+                                 m["serial_steps"] + m["bonuses"], len(actual))
+                self.assertLessEqual(m["terminal_batches"], 1)
+                self.assertEqual(m["recovery_outputs"], 0)
+                if m["terminal_batches"]:
+                    pos, ids = cpu.batches[-1]
+                    self.assertEqual(pos + len(ids), cpu.end + limit - 1)
+                records.append(dict(m, hit=hit, calls=cpu.batches[calls:]))
             self.assertTrue(all(len(ids) == 1 for _, ids in cpu.feeds), cpu.feeds)
-            self.assertEqual(len(cpu.batches), sum(
-                m["batches"] - m["scalar_batches"] + m["batch_errors"] for m in records))
             return records
 
+
+class SafetyTests(Scenario, unittest.TestCase):
     def test_state_fault_really_changes_the_next_step(self):
         broken, serial = FaultCPU("state"), FaultCPU()
         ids = (3, 4)
@@ -125,120 +140,110 @@ class SafetyTests(unittest.TestCase):
         self.assertNotEqual(broken.save(broken.size()), serial.save(serial.size()))
         self.assertNotEqual(broken.feed([5], pos + 2), serial.feed([5], pos + 2))
 
-    def test_auto_checks_both_widths_once_and_uses_real_batches(self):
+    def test_auto_waits_for_a_real_candidate(self):
         cpu = FaultCPU()
         rows = self.run_turns(cpu)
-        self.assertEqual(cpu.probes, [(len(PREFIX), tuple(map(ord, SUFFIX[:n]))) for n in (2, 3)])
+        self.assertEqual([r["hit"] for r in rows], [0, len(PREFIX), len(PREFIX)])
+        self.assertFalse(rows[0]["calls"])
+        self.assertEqual(rows[0]["probe_calls"], 0)
+        self.assertEqual(rows[0]["probe_ns"], 0)
         self.assertEqual(sum(m["probe_calls"] for m in rows), 1)
-        self.assertEqual(sum(m["probe_widths"] for m in rows), 2)
+        self.assertEqual(sum(m["probe_passes"] for m in rows), 1)
         self.assertEqual(sum(m["probe_failures"] for m in rows), 0)
         self.assertEqual(rows[-1]["backend_state"], "ready")
-        self.assertTrue(cpu.batches)
-        self.assertGreater(sum(m["accepted"] for m in rows), 0)
-        self.assertFalse(any(m["scalar_batches"] for m in rows))
+        pos, ids = rows[1]["calls"][0]
+        self.assertEqual(pos, cpu.end + 3)
+        self.assertEqual(ids, tuple(cpu.expected(pos + i) for i in range(3)))
+        self.assertGreater(rows[1]["accepted"], 0)
+        self.assertGreater(rows[1]["scalar_batches"], 0)
 
-    def test_failure_at_either_width_latches_scalar_before_decode(self):
-        for fault in ("state", "first", "last", "error"):
-            for width in (2, 3):
-                with self.subTest(fault=fault, width=width):
-                    cpu = FaultCPU(fault, width)
-                    rows = self.run_turns(cpu)
-                    self.assertEqual([len(ids) for _, ids in cpu.probes], list(range(2, width + 1)))
-                    self.assertEqual(sum(m["probe_calls"] for m in rows), 1)
-                    self.assertEqual(sum(m["probe_failures"] for m in rows), 1)
-                    reason = next(m["probe_reason"] for m in rows if m["probe_failures"])
-                    kind = "state" if fault == "state" else "prediction"
-                    self.assertEqual(reason, "backend-error" if fault == "error" else f"{kind}-{width}")
-                    self.assertEqual(rows[-1]["backend_state"], "serial")
-                    self.assertFalse(cpu.batches)
-                    self.assertGreater(sum(m["scalar_batches"] for m in rows), 0)
-
-    def test_dirty_decode_exception_retries_the_same_candidate_serially(self):
-        for fault in ("decode", "length", "invalid", "both"):
+    def test_prediction_or_state_mismatch_disables_batching(self):
+        for fault in ("state", "first", "last"):
             with self.subTest(fault=fault):
-                cpu = FaultCPU(fault, width=3)
+                cpu = FaultCPU(fault, 3)
                 rows = self.run_turns(cpu)
-                self.assertEqual(sum(m["probe_failures"] for m in rows), 0)
-                self.assertEqual(sum(m["batch_errors"] for m in rows), 1)
+                self.assertEqual(len(cpu.batches), 1)
+                self.assertEqual(rows[1]["probe_failures"], 1)
+                self.assertEqual(rows[1]["probe_passes"], 0)
+                self.assertTrue(rows[1]["probe_reason"])
+                self.assertEqual(rows[-1]["backend_state"], "serial")
+                self.assertFalse(rows[-1]["calls"])
+                self.assertTrue(all(m["scalar_batches"] == m["batches"] for m in rows))
+                self.assertGreater(sum(m["accepted"] for m in rows), 0)
+
+    def test_dirty_decode_exception_or_malformed_predictions(self):
+        for fault in ("decode", "error", "length", "invalid", "both"):
+            with self.subTest(fault=fault):
+                cpu = FaultCPU(fault, 3)
+                rows = self.run_turns(cpu)
                 self.assertEqual(len(cpu.batches), 1)
                 self.assertEqual(rows[-1]["backend_state"], "serial")
-                self.assertEqual(rows[1]["probe_reason"],
-                                 "guard-restore-error" if fault == "both" else "batch-error")
+                self.assertEqual(rows[1]["batch_errors"], 1)
+                self.assertEqual(rows[1]["guard_restore_errors"], int(fault == "both"))
+                self.assertFalse(rows[-1]["calls"])
 
-    def test_guard_restore_failure_replays_confirmed_history_at_original_boundary(self):
-        for change in (5, 6):
-            with self.subTest(change=change):
-                cpu = FaultCPU("guard", width=3)
-                rows = self.run_turns(cpu, change=change)
-                self.assertEqual(rows[1]["probe_reason"], "guard-restore-error")
-                self.assertEqual(rows[1]["restores"], 1)
-                self.assertEqual(rows[2]["backend_state"], "serial")
-                self.assertEqual(len(cpu.batches), 1)
-                self.assertEqual(cpu.prefills[-3:-1], [
-                    (0, tuple(map(ord, PREFIX))), (len(PREFIX), tuple(map(ord, SUFFIX)))])
-
-    def test_restore_exception_rebuilds_the_prefix(self):
-        cpu = FaultCPU("restore", width=3)
-        rows = self.run_turns(cpu)
-        self.assertIn("restore-error", [m["probe_reason"] for m in rows])
-        self.assertFalse(cpu.batches)
-        self.assertEqual(rows[-1]["backend_state"], "serial")
+    def test_restore_exception_rebuilds_at_original_boundary(self):
+        for fault in ("restore", "guard"):
+            for change in (None, 5, 6):
+                with self.subTest(fault=fault, change=change):
+                    cpu = FaultCPU(fault, 3)
+                    rows = self.run_turns(cpu, change=change, suffixes=(SUFFIX,)*2)
+                    self.assertEqual(rows[1]["guard_restore_errors"], 1)
+                    self.assertEqual(rows[1]["backend_state"], "serial")
+                    self.assertEqual(cpu.prefills[-2:], [
+                        (0, tuple(map(ord, PREFIX))), (len(PREFIX), tuple(map(ord, SUFFIX)))])
 
     def test_serial_never_uses_batch_api(self):
-        cpu = FaultCPU("error")
+        cpu = FaultCPU("error", 3)
         rows = self.run_turns(cpu, "serial")
         self.assertFalse(cpu.probes or cpu.batches)
         self.assertTrue(all(m["backend_state"] == "serial" and not m["probe_calls"] for m in rows))
+        self.assertTrue(all(m["buffer_bytes"] == 0 for m in rows))
         self.assertGreater(sum(m["scalar_batches"] for m in rows), 0)
 
-    def test_recheck_detects_a_later_backend_change(self):
+    def test_audit_detects_a_later_state_change(self):
         def fail_late(turn, cpu):
             if turn == 2:
                 cpu.fault = "state"
 
         cpu = FaultCPU(width=3)
-        rows = self.run_turns(cpu, "recheck", before=fail_late)
-        self.assertEqual(rows[1]["backend_state"], "ready")
+        rows = self.run_turns(cpu, "audit", before=fail_late)
+        self.assertGreater(rows[1]["probe_passes"], 0)
         self.assertEqual(rows[2]["backend_state"], "serial")
         self.assertEqual(rows[2]["probe_failures"], 1)
-        self.assertEqual(rows[2]["scalar_batches"], rows[2]["batches"])
-        self.assertEqual([m["probe_calls"] for m in rows[1:]], [1, 1])
+        self.assertTrue(all(not m["terminal_batches"] for m in rows))
 
     def test_no_cache_or_no_probe_space(self):
         for budget in (0, 31000, 80000):
             with self.subTest(budget=budget):
-                cpu = FaultCPU("state")
+                cpu = FaultCPU("state", 3)
                 rows = self.run_turns(cpu, budget=budget)
                 self.assertFalse(cpu.batches)
                 self.assertNotEqual(rows[-1]["backend_state"], "ready")
                 if budget == 0:
-                    self.assertFalse(cpu.probes)
                     self.assertTrue(all(m["retained"] == 0 for m in rows))
                 elif budget == 80000:
-                    self.assertIn("space", [m["probe_reason"] for m in rows])
                     self.assertTrue(all(m["prefix_bytes"] == len(PREFIX) * 1000 for m in rows))
+                    self.assertGreater(sum(m["probe_skips"] for m in rows), 0)
 
-    def test_short_suffix_does_not_enable_unchecked_batches(self):
-        cpu = FaultCPU()
-        rows = self.run_turns(cpu, suffixes=("qr", "qr", SUFFIX))
-        self.assertFalse(any(m["probe_calls"] for m in rows[:2]))
-        self.assertEqual(rows[1]["batches"], rows[1]["scalar_batches"])
-        self.assertEqual(rows[2]["backend_state"], "ready")
+    def test_short_suffix_cannot_bypass_qualification(self):
+        cpu = FaultCPU("state", 3)
+        rows = self.run_turns(cpu, suffixes=("q",)*3)
+        self.assertEqual(rows[1]["backend_state"], "serial")
+        self.assertEqual(rows[1]["probe_failures"], 1)
+        self.assertFalse(rows[2]["calls"])
 
     def test_reject_first_or_second_without_multitoken_replay(self):
-        # The first repeated turn proposes two candidates after four matching tokens.
-        for mode in ("auto", "serial"):
+        # Repeating one turn makes a real two-token draft after the fourth output.
+        for mode in ("auto", "serial", "audit"):
             for output_index in (5, 6):
                 with self.subTest(mode=mode, output_index=output_index):
                     cpu = FaultCPU()
                     m = self.run_turns(cpu, mode, suffixes=(SUFFIX, SUFFIX), change=output_index)[1]
                     self.assertEqual(m["mismatches"], 1)
-                    if mode == "auto":
-                        self.assertEqual(m["restores"], 1)
-                        self.assertGreaterEqual(m["recovery_steps"], output_index - 4)
-                    else:
-                        self.assertEqual(m["scalar_rejections"], 1)
-                        self.assertEqual((m["restores"], m["recovery_steps"]), (0, 0))
+                    self.assertEqual(m["scalar_rejections"], 1)
+                    self.assertEqual(m["rejected"], 7 - output_index)
+                    self.assertEqual(m["recovery_steps"], 0)
 
 
 if __name__ == "__main__":

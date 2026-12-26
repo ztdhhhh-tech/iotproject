@@ -10,21 +10,22 @@ import subprocess
 import sys
 
 if __package__:
-    from .analyze import aggregate, check, experiment_size, export, load, read_run, skip_v4
+    from .analyze import aggregate, check, experiment_size, export, load, read_run, skip_v5
 else:
-    from analyze import aggregate, check, experiment_size, export, load, read_run, skip_v4
+    from analyze import aggregate, check, experiment_size, export, load, read_run, skip_v5
 
-BASIC = ("off", "v4", "serial", "on")
+BASIC = ("off", "v5", "serial", "on")
 SUITES = {
-    "long-AABABA": ((2, 4), ("off", "v4", "on", "serial", "recheck", "no-gain")),
+    "long-AABABA": ((2, 4), ("off", "v5", "on", "serial", "audit", "half", "no-gain")),
     "long-AAABBA": ((2,), BASIC),
     "long-AABBCC": ((2,), BASIC),
     "AAABAA": ((2,), BASIC),
     "AAABBA": ((2,), BASIC),
     "AAABBB": ((2,), BASIC),
-    "variants": ((4,), ("v4", "on", "serial", "recheck", "no-gain")),
-    "repeat": ((2, 4), ("off", "v4", "on", "serial")),
-    "late": ((2, 4), ("off", "v4", "on", "serial")),
+    "variants": ((4,), ("off", "v5", "on", "serial", "audit", "no-gain")),
+    "repeat": ((2, 4), ("off", "v5", "on", "serial")),
+    "late": ((2, 4), ("off", "v5", "on", "serial", "half")),
+    "warm-late": ((2,), ("off", "v5", "on", "half", "serial")),
 }
 
 
@@ -49,8 +50,14 @@ def inputs(name):
                 r[field] = re.sub(r'(工单|设备|"device":|通道|"channel":)([0-9]+)', change, r[field])
     elif name == "repeat":
         # The first turn starts with an empty history. Successive requests
-        # deliberately reuse the text so V5 can propose from confirmed IDs.
+        # deliberately reuse the text so V6 can propose from confirmed IDs.
         rows = [dict(base[1], turn=i+1) for i in range(6)]
+    elif name == "warm-late":
+        # Two shorter real queries warm the pool without preloading any answers.
+        # Their prefix plus one long sibling still fits at 2S with the pool.
+        late = [json.loads(line) for line in inputs("late").splitlines()[:4]]
+        rows = [dict(row, task=1, turn=i+1, scenario="warm late split AABA")
+                for i, row in enumerate([base[0], base[0], *late])]
     elif name == "late":
         # Keep the original V4 late-split diagnostic byte-for-byte.
         a = base[5]["prefix"]
@@ -72,16 +79,16 @@ def inputs(name):
     return "".join(json.dumps(r, ensure_ascii=False)+"\n" for r in rows).encode()
 
 
-def jobs(name, skip_v4=False):
+def jobs(name, skip_v5=False):
     sizes, modes = SUITES[name]
     for k in sizes:
         for mode in (modes if k == 2 or len(sizes) == 1 else reversed(modes)):
-            if not (skip_v4 and mode == "v4"):
+            if not (skip_v5 and mode == "v5"):
                 yield 1, k, mode
-        if name == "long-AABABA":
+        if name == "long-AABABA" or (name == "late" and k == 2):
             for rep in (2, 3):
-                for mode in (("v4", "on") if (rep+k//2)%2 == 0 else ("on", "v4")):
-                    if not (skip_v4 and mode == "v4"):
+                for mode in (("v5", "on") if (rep+k//2)%2 == 0 else ("on", "v5")):
+                    if not (skip_v5 and mode == "v5"):
                         yield rep, k, mode
 
 
@@ -91,7 +98,7 @@ def location(src, rep):
 
 def audit(folder, size):
     totals, detail = [], []
-    skip = bool(skip_v4(folder.parent))
+    skip = bool(skip_v5(folder.parent))
     for name in SUITES:
         src = folder / name
         data = inputs(name)
@@ -115,9 +122,9 @@ def main():
     root = args.out.resolve()
     size = experiment_size(root, load(root / "reference.json"))
     model = Path(os.environ["MODEL"]).resolve(strict=True)
-    skip = bool(skip_v4(root))
-    if not skip and not os.environ.get("F10_V4_RUNNER"):
-        parser.error("use reproduce.sh to prepare the original V4 control")
+    skip = bool(skip_v5(root))
+    if not skip and not os.environ.get("F10_V5_RUNNER"):
+        parser.error("use reproduce.sh to prepare the original V5 control")
     folder = root / "extra"
     folder.mkdir()
     for name in SUITES:
@@ -132,13 +139,14 @@ def main():
             is_ref = mode == "reference"
             label = mode if is_ref else f"{mode}-{k}S"
             env = dict(os.environ, F10_MODE="variable", F10_OPT="full", F10_ABLATE="none",
-                       F10_SAFETY=mode if mode in ("serial", "recheck") else "auto",
+                       F10_BRANCH="half" if mode == "half" else "full", F10_PLAIN="0",
+                       F10_SAFETY=mode if mode in ("serial", "audit") else "auto",
                        F10_DISABLE="gain" if mode == "no-gain" else "none")
             env.pop("AIOT_PROFILE", None)
             runner = "./framework/starter/runner" if is_ref else "./framework/runner"
-            if mode == "v4":
-                runner = env["F10_V4_RUNNER"]
-            cmd = [sys.executable, "framework/check.py", trace, dest / (label+".json"),
+            if mode == "v5":
+                runner = env["F10_V5_RUNNER"]
+            cmd = [sys.executable, "-B", "framework/check.py", trace, dest / (label+".json"),
                    model, str(args.threads), str(0 if is_ref else k*size),
                    "off" if is_ref or mode == "off" else "on", "--runner", runner]
             if not is_ref:

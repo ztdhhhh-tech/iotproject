@@ -37,32 +37,26 @@ class ToyCPU:
         return self.n
 
     def save(self, n):
-        assert self.n == n
-        return bytearray(self.state) if n == 64 else bytearray(n)
+        block = bytearray(n)
+        self.save_into(block)
+        return block
 
     def save_into(self, block):
         assert len(block) == self.size()
-        block[:len(self.state)] = bytes(self.state)
+        block[:] = bytes(self.state).ljust(len(block), b"\0")
 
     def restore(self, block, pos):
-        if isinstance(block, memoryview):
-            block = block[:pos-10]
-        assert len(block) + 10 == pos
-        self.state = list(block)
+        assert len(block) == self.size()
+        self.state = list(block[:pos-10])
 
     def clear(self):
         self.state.clear()
 
 
 def session(answer=(), budget=2**20, opt="full", **kw):
-    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none", F10_ABLATE="none"):
-        s = Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
-        # These isolated decode tests intentionally skip the prefill callback.
-        # End-to-end qualification is exercised in test_v5.py.
-        if s.gate.data is not None:
-            from solution.safety import READY
-            s.gate.data[0] = READY
-        return s
+    with patch.dict(os.environ, F10_MODE="variable", F10_OPT=opt, F10_DISABLE="none",
+                    F10_ABLATE="none", F10_SAFETY="auto", F10_BRANCH="full", F10_PLAIN="0"):
+        return Implementation(ToyCPU(list(answer), **kw), Policy(budget, 2))
 
 
 def evaluate(answer, history, limit=None, **kw):
@@ -86,7 +80,8 @@ def evaluate(answer, history, limit=None, **kw):
     if answer[-1] != 0:
         assert s.cpu.state == answer[:-1]
     assert m["accepted"] + m["mismatches"] + m["bonuses"] + m["serial_steps"] + m["recovery_outputs"] + 1 == len(answer)
-    assert m["buffer_hits"] + m["buffer_allocs"] == m["batches"]
+    assert m["terminal_batches"] + m["scalar_batches"] == m["batches"]
+    assert m["scalar_rejections"] == m["mismatches"]
     return s
 
 
@@ -97,7 +92,9 @@ class Tests(unittest.TestCase):
             wrong = truth.copy()
             wrong[i+1] = 91
             s = evaluate(truth, wrong)
-            self.assertEqual(s.metrics["replay_tokens"], 1+i)
+            self.assertEqual(s.metrics["replay_tokens"], 0)
+            self.assertEqual(s.metrics["rejected"], 2-i)
+            self.assertEqual(s.metrics["discarded"], 1-i)
             self.assertEqual(s.metrics["mismatches"], 1)
             # A rejected proposal cannot increase the old vote count.
             k = key_of([truth[i]], 1)
@@ -107,6 +104,8 @@ class Tests(unittest.TestCase):
         answer = [1, 2, 3, 4, 5, 6]
         s = evaluate(answer, answer + [7])
         self.assertEqual((s.metrics["accepted"], s.metrics["bonuses"]), (3, 2))
+        self.assertEqual(s.metrics["accepted"], s.metrics["proposed"])
+        self.assertEqual(s.metrics["rejected"], 0)
         self.assertEqual(s.metrics["replay_tokens"], 0)
         self.assertEqual(evaluate([1], answer).metrics["batches"], 0)
 
@@ -143,8 +142,9 @@ class Tests(unittest.TestCase):
         answer = [1, 2, 3, 4, 5]
         self.assertEqual(evaluate(answer, answer, budget=0).metrics["proposed"], 0)
         s = evaluate(answer, answer, size=2**20)
-        self.assertGreater(s.metrics["budget_skips"], 0)
-        self.assertEqual(s.metrics["batches"], 0)
+        self.assertGreater(s.metrics["probe_skips"] + s.metrics["budget_skips"], 0)
+        self.assertEqual(s.metrics["terminal_batches"], 0)
+        self.assertEqual(s.metrics["accepted"], s.metrics["proposed"])
 
 
     def test_guard_pool_grows_and_reuses(self):
@@ -190,14 +190,19 @@ class Tests(unittest.TestCase):
 
     def test_no_terminal_replay(self):
         s = evaluate([1, 0], [1, 2, 3], limit=6)
-        self.assertEqual((s.metrics["terminal_rejects"], s.metrics["restores"]), (1, 0))
+        self.assertEqual((s.metrics["scalar_rejections"], s.metrics["restores"]), (1, 0))
+        self.assertEqual(s.metrics["generated"], 2)
 
-    def test_modes_and_fused_recovery(self):
+    def test_modes_and_serial_rejection(self):
         for mode in ("full", "pool", "legacy"):
-            s = evaluate([1, 2, 3, 4, 5, 6], [1, 2, 9, 4, 5, 6], opt=mode)
-            self.assertEqual(s.metrics["recovery_outputs"], int(mode == "full"))
-            self.assertEqual(s.metrics["restores"], 1)
-            self.assertEqual(s.metrics["replay_tokens"], 2)
+            # Leave three outputs for the terminal window, so the 9 is the
+            # second tested draft, rather than a skipped slot before a bonus.
+            s = evaluate([1, 2, 3, 4, 5, 6, 7], [1, 2, 9, 4, 5, 6, 7], opt=mode)
+            self.assertEqual(s.metrics["mismatches"], 1)
+            self.assertEqual(s.metrics["scalar_rejections"], 1)
+            self.assertEqual(s.metrics["recovery_outputs"], 0)
+            self.assertEqual(s.metrics["restores"], 0)
+            self.assertEqual(s.metrics["replay_tokens"], 0)
             self.assertEqual(s.metrics["buffer_bytes"] == 0, mode == "legacy")
 
     def test_history_fuzz_and_empty_budget(self):

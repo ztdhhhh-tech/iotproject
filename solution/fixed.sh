@@ -14,7 +14,7 @@ a,b = (json.load(open(p)) for p in sys.argv[1:])
 assert a["sha256"] == b["sha256"] and b["summary"]["verified"] and a["summary"]["n"] == 48
 print(b["summary"]["budget"])' "$ref" "$out/on-${k}S.json")
     echo "$(date -Is) $stem"
-    F10_SAFETY=auto F10_OPT=full F10_DISABLE=none F10_ABLATE=none F10_MODE=fixed2 \
+    F10_SAFETY=auto F10_BRANCH=full F10_PLAIN=0 F10_OPT=full F10_DISABLE=none F10_ABLATE=none F10_MODE=fixed2 \
         AIOT_PROFILE="${stem}-phases.json" python3 -B framework/check.py \
         framework/dev.jsonl "${stem}.json" "$MODEL" "$threads" "$budget" on --ref "$ref"
 done

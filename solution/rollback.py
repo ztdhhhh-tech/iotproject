@@ -14,7 +14,7 @@ class RollbackBuffer:
         session.release(self.charge)
         self.charge = 0
 
-    def acquire(self, session, n, metrics):
+    def acquire(self, session, n, metrics, *, extra=None, leave=0):
         """Reuse storage, not contents. Never displace the most recent prefix."""
         if self.data is not None and len(self.data) >= n:
             metrics["buffer_hits"] += 1
@@ -22,6 +22,8 @@ class RollbackBuffer:
         sizes = session.policy.sizes
         protected = sizes[next(reversed(sizes))] if sizes else 0
         available = session.budget - session.aux_bytes - protected
+        if extra is not None:
+            available = session.budget - session.used + self.charge - leave
         if n + HEADER > available:
             return False
         if self.charge:
@@ -32,7 +34,7 @@ class RollbackBuffer:
             session.evict(next(iter(sizes)))
             metrics["guard_evictions"] += 1
         # Grow only into free space. Do not evict a prefix for spare capacity.
-        total = min(session.budget - session.used, minimum + n // 8)
+        total = min(session.budget - session.used - leave, minimum + (n // 8 if extra is None else extra))
         session.reserve(total)
         try:
             block = bytearray(total - HEADER)
